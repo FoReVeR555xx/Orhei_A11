@@ -1416,6 +1416,7 @@ const CLOUD_STATE_ID='main';
 let cloudReady=false;
 let cloudSaveTimer=null;
 let cloudSavePromise=null;
+let cloudSaveKickoff=false;
 let cloudSaveDirty=false;
 let localMutationVersion=0;
 let lastCloudStatePayload=null;
@@ -1659,8 +1660,12 @@ async function pushCloudStateAttempt(){
   if(!navigator.onLine) throw new Error('Нет подключения к интернету');
   if(!supabaseClient) throw new Error('Клиент Supabase не настроен');
   if(!cloudReady) throw new Error('Подключение к Supabase ещё не готово');
-  const {data:{user},error:userError}=await supabaseClient.auth.getUser();
-  if(userError) throw userError;
+  // Reuse the already-established local session on every save. getUser() performs
+  // a network round-trip; getSession() reads the cached session and avoids adding
+  // an authentication request to every document creation.
+  const {data:{session},error:sessionError}=await supabaseClient.auth.getSession();
+  if(sessionError) throw sessionError;
+  const user=session?.user;
   if(!user) throw new Error('Сессия пользователя Supabase не найдена');
   const incoming=cloudSafeState();
   // These three writes target independent storage: services, orders and shared
@@ -1790,7 +1795,29 @@ async function flushPendingSync(force=false){
   }finally{pendingSyncInProgress=false;if(document.getElementById('modalBox')?.innerHTML.includes('Синхронизация изменений'))showSyncDetails();if(pendingSyncConnectionEventQueued){pendingSyncConnectionEventQueued=false;Promise.resolve().then(()=>resumePendingSyncOnConnectionEvent())}}
 }
 async function retryPendingSyncNow(button){if(button){button.disabled=true;button.textContent='Отправка…'}const ok=await flushPendingSync(true);if(button&&button.isConnected){button.disabled=false;button.textContent=ok?'Отправлено':'Повторить отправку'}if(!ok&&document.getElementById('modalBox')?.innerHTML.includes('Синхронизация изменений'))showSyncDetails();return ok}
-function pushCloudState(){if(!state.user)return;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(async()=>{if(!state.user)return;try{await pushCloudStateNow();if(readPendingSync().length)await flushPendingSync()}catch(e){console.error('Supabase save failed after retries',e);queuePendingSync(String(e?.message||'Ошибка сохранения'));setRealtimeIndicator('error','Ошибка синхронизации');if(!supabaseRetryNoticeShown){supabaseRetryNoticeShown=true;alert('Не удалось подтвердить сохранение в Supabase. Изменения оставлены локально и добавлены в очередь повторной отправки.')}}},250)}
+function pushCloudState(){
+  if(!state.user)return;
+  // Start the cloud write immediately after the synchronous local save. Do not
+  // debounce document creation behind a 250 ms timer.
+  if(cloudSaveKickoff)return;
+  cloudSaveKickoff=true;
+  Promise.resolve().then(async()=>{
+    cloudSaveKickoff=false;
+    if(!state.user)return;
+    try{
+      await pushCloudStateNow();
+      if(readPendingSync().length)await flushPendingSync();
+    }catch(e){
+      console.error('Supabase save failed',e);
+      queuePendingSync(String(e?.message||'Ошибка сохранения'));
+      setRealtimeIndicator('error','Ошибка синхронизации');
+      if(!supabaseRetryNoticeShown){
+        supabaseRetryNoticeShown=true;
+        alert('Не удалось подтвердить сохранение в Supabase. Изменения оставлены локально и добавлены в очередь повторной отправки.');
+      }
+    }
+  });
+}
 function resumePendingSyncOnConnectionEvent(){if(!state.user||!readPendingSync().length||!navigator.onLine||!supabaseClient||!cloudReady)return;if(pendingSyncInProgress){pendingSyncConnectionEventQueued=true;return}if(realtimeConnectionReady)flushPendingSync(false);else startRealtimeSync()}
 window.addEventListener('online',()=>{setRealtimeIndicator('syncing','Восстановление связи…');resumePendingSyncOnConnectionEvent()});
 window.addEventListener('offline',()=>{realtimeConnectionReady=false;setRealtimeIndicator('offline','Нет связи');renderPendingSyncBadge()});
