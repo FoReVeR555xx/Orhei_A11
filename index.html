@@ -1415,6 +1415,9 @@ const supabaseClient = (window.supabase && SUPABASE_URL && SUPABASE_PUBLISHABLE_
 const CLOUD_STATE_ID='main';
 let cloudReady=false;
 let cloudSaveTimer=null;
+let cloudSavePromise=null;
+let cloudSaveDirty=false;
+let localMutationVersion=0;
 let lastCloudStatePayload=null;
 let templateBackgroundLoaded=false;
 function cloudEmail(login){ return String(login||'').trim().toLowerCase()+'@bomba.local'; }
@@ -1430,6 +1433,30 @@ function cloudSafeState(){
   if(clean.siteSettings?.serviceTemplateConfig){ clean.siteSettings.serviceTemplateConfig={...clean.siteSettings.serviceTemplateConfig}; delete clean.siteSettings.serviceTemplateConfig.background; }
   return clean;
 }
+function findCloudMergeConflict(base,server,incoming,path=''){
+  const equal=(a,b)=>stableCloudStringify(a)===stableCloudStringify(b);
+  const serverChanged=!equal(server,base),localChanged=!equal(incoming,base);
+  if(!serverChanged||!localChanged||equal(server,incoming))return null;
+  const arrays=[base,server,incoming];
+  if(arrays.every(Array.isArray)){
+    const keyed=arrays.every(list=>list.every(item=>item&&typeof item==='object'&&!Array.isArray(item)&&item.id!==undefined));
+    if(!keyed)return path||'root';
+    const bm=new Map(base.map(item=>[String(item.id),item])),sm=new Map(server.map(item=>[String(item.id),item])),im=new Map(incoming.map(item=>[String(item.id),item]));
+    for(const id of new Set([...bm.keys(),...sm.keys(),...im.keys()])){
+      const before=bm.get(id),remote=sm.get(id),local=im.get(id);
+      if(!equal(remote,before)&&!equal(local,before)&&!equal(remote,local))return `${path}[id=${id}]`;
+    }
+    return null;
+  }
+  if(base&&server&&incoming&&typeof base==='object'&&typeof server==='object'&&typeof incoming==='object'&&!Array.isArray(base)&&!Array.isArray(server)&&!Array.isArray(incoming)){
+    for(const key of new Set([...Object.keys(base),...Object.keys(server),...Object.keys(incoming)])){
+      const conflict=findCloudMergeConflict(base[key],server[key],incoming[key],path?path+'.'+key:key);
+      if(conflict)return conflict;
+    }
+    return null;
+  }
+  return path||'root';
+}
 let lastCloudServicesJson=null;
 let lastCloudOrdersJson=null;
 function cloudTimestamp(value){
@@ -1441,6 +1468,32 @@ function cloudTimestamp(value){
 function applyCloudStatePayload(p){
   if(!p||typeof p!=='object')return;
   ['deliveryArchive','sales','salesArchive','walletRows','walletLastUpdated','walletArchive','deliveryCategories','reportBindings','logs','groups','permissions','siteSettings','eventSettings','announcements','tabOrders'].forEach(k=>{if(p[k]!==undefined) state[k]=p[k]});
+}
+// Apply background refreshes only to sections that have no local unsaved edits.
+function applyRemoteSectionsWithoutOverwritingLocal(payload,requestVersion,allowedKeys=['announcements','siteSettings']){
+  if(!payload||typeof payload!=='object'||requestVersion!==localMutationVersion)return [];
+  const current=cloudSafeState(),applied=[];
+  Object.keys(payload).forEach(key=>{
+    if(!allowedKeys.includes(key))return;
+    const baseline=lastCloudStatePayload&&Object.prototype.hasOwnProperty.call(lastCloudStatePayload,key)?lastCloudStatePayload[key]:undefined;
+    if(stableCloudStringify(current[key])!==stableCloudStringify(baseline))return;
+    state[key]=payload[key];
+    lastCloudStatePayload=lastCloudStatePayload&&typeof lastCloudStatePayload==='object'?lastCloudStatePayload:{};
+    lastCloudStatePayload[key]=JSON.parse(JSON.stringify(payload[key]));
+    applied.push(key);
+  });
+  return applied;
+}
+async function refreshCloudStateSafely(requestVersion){
+  if(!supabaseClient||requestVersion!==localMutationVersion)return false;
+  const {data,error}=await supabaseClient.from('app_state_sections').select('section_key,payload');
+  if(error)throw error;
+  const payload={};(data||[]).forEach(row=>{if(row&&typeof row.section_key==='string')payload[row.section_key]=row.payload});
+  if(Object.keys(payload).length)return applyRemoteSectionsWithoutOverwritingLocal(payload,requestVersion,Object.keys(payload)).length>0;
+  const legacy=await supabaseClient.from('app_state').select('payload').eq('id',CLOUD_STATE_ID).maybeSingle();
+  if(legacy.error)throw legacy.error;
+  if(legacy.data?.payload)return applyRemoteSectionsWithoutOverwritingLocal(legacy.data.payload,requestVersion,Object.keys(legacy.data.payload)).length>0;
+  return false;
 }
 async function loadTemplateBackgroundCloud(force=false){
   if(!supabaseClient||(!force&&templateBackgroundLoaded))return false;
@@ -1540,7 +1593,10 @@ async function persistNormalizedCollection(table,items,kind,previousJson){
   const previousMap=new Map((previousItems||[]).map(item=>[String(item.id),item]));
   const currentMap=new Map(currentItems.map(item=>[String(item.id),item]));
   const now=new Date().toISOString();
-  const changed=currentItems.filter(item=>!previousMap.has(String(item.id))||JSON.stringify(previousMap.get(String(item.id)))!==JSON.stringify(item));
+  const changed=currentItems.filter(item=>!previousMap.has(String(item.id))||stableCloudStringify(previousMap.get(String(item.id)))!==stableCloudStringify(item));
+  const verifyPresentIds=changed.map(item=>String(item.id));
+  const plannedRemoved=previousMap.size?[...previousMap.keys()].filter(id=>!currentMap.has(id)):[];
+  let verifyAbsentIds=[];
   const rows=changed.map(item=>{
     const id=String(item.id);
     if(kind==='order'){
@@ -1549,17 +1605,47 @@ async function persistNormalizedCollection(table,items,kind,previousJson){
     }
     return {id,service_number:String(item.number||item.service_number||id),created_by:item.createdBy?String(item.createdBy):null,created_at:cloudTimestamp(item.createdAt||item.created_at),updated_at:now,payload:item};
   });
+  // Best-effort optimistic conflict check: never overwrite/delete a document if
+  // another user has already changed its server payload since our last snapshot.
+  // A database-side compare-and-swap RPC is still required to close the tiny race
+  // between this read and the following write.
+  const inspectIds=[...new Set([...verifyPresentIds,...plannedRemoved])];
+  if(previousMap.size&&inspectIds.length){
+    const {data:serverRows,error:readError}=await supabaseClient.from(table).select('id,payload').in('id',inspectIds);
+    if(readError)throw readError;
+    const serverMap=new Map((serverRows||[]).map(row=>[String(row.id),row]));
+    for(const item of changed){
+      const id=String(item.id),baseline=previousMap.get(id),remote=serverMap.get(id);
+      if(baseline&&!remote)throw new Error(`Конфликт ${kind} ${id}: документ удалён другим пользователем; обновите список перед повтором`);
+      if(baseline&&stableCloudStringify(remote.payload)!==stableCloudStringify(baseline))throw new Error(`Конфликт ${kind} ${id}: документ изменён другим пользователем; локальная версия не перезаписала серверную`);
+      if(!baseline&&remote&&stableCloudStringify(remote.payload)!==stableCloudStringify(kind==='order'?{...item,id:item.id,status:item.status}:item))throw new Error(`Конфликт ${kind} ${id}: такой ID уже существует с другими данными`);
+    }
+    for(const id of plannedRemoved){
+      const remote=serverMap.get(id),baseline=previousMap.get(id);
+      if(remote&&baseline&&stableCloudStringify(remote.payload)!==stableCloudStringify(baseline))throw new Error(`Конфликт удаления ${kind} ${id}: документ изменён другим пользователем; удаление отменено`);
+    }
+  }
   if(rows.length){const {error}=await supabaseClient.from(table).upsert(rows,{onConflict:'id'});if(error)throw error;}
-  // When a previous full snapshot exists, delete only IDs that disappeared locally.
-  // On a first/unknown snapshot, keep the conservative full reconciliation path.
+  // Never perform a destructive full reconciliation when the previous snapshot
+  // is unknown: the local list may be incomplete and must not erase server rows.
   if(previousMap.size){
-    const removed=[...previousMap.keys()].filter(id=>!currentMap.has(id));
-    if(removed.length){const {error}=await supabaseClient.from(table).delete().in('id',removed);if(error)throw error;}
-  }else if(previousItems===null){
-    const {data:existing,error}=await supabaseClient.from(table).select('id');if(error)throw error;
-    const keep=new Set(currentItems.map(item=>String(item.id)));
-    const removed=(existing||[]).map(row=>String(row.id)).filter(id=>!keep.has(id));
-    if(removed.length){const {error:deleteError}=await supabaseClient.from(table).delete().in('id',removed);if(deleteError)throw deleteError;}
+    verifyAbsentIds=plannedRemoved;
+    if(plannedRemoved.length){const {error}=await supabaseClient.from(table).delete().in('id',plannedRemoved);if(error)throw error;}
+  }
+  // PostgREST may return HTTP 200 with zero affected rows under RLS. Verify the
+  // actual row set for every id this operation intended to insert/update/delete.
+  if(verifyPresentIds.length){
+    const {data:present,error:verifyError}=await supabaseClient.from(table).select('id').in('id',verifyPresentIds);
+    if(verifyError)throw verifyError;
+    const found=new Set((present||[]).map(row=>String(row.id)));
+    const missing=verifyPresentIds.filter(id=>!found.has(id));
+    if(missing.length)throw new Error(`Supabase не подтвердил сохранение ${kind}: ${missing.join(', ')}`);
+  }
+  if(verifyAbsentIds.length){
+    const {data:remaining,error:verifyDeleteError}=await supabaseClient.from(table).select('id').in('id',verifyAbsentIds);
+    if(verifyDeleteError)throw verifyDeleteError;
+    const stillThere=(remaining||[]).map(row=>String(row.id));
+    if(stillThere.length)throw new Error(`Supabase не подтвердил удаление ${kind}: ${stillThere.join(', ')}`);
   }
   return currentJson;
 }
@@ -1590,6 +1676,23 @@ async function pushCloudStateAttempt(){
   const changedBase={},changedIncoming={};
   changedSectionKeys.forEach(key=>{changedBase[key]=previousPayload[key];changedIncoming[key]=incoming[key]});
   const stateChanged=changedSectionKeys.length>0;
+  if(stateChanged){
+    // Preflight overlapping edits in JSON sections (especially productOrders and
+    // serviceActs). The RPC still performs the merge under row locks; this check
+    // prevents a committed concurrent edit to the same document being silently replaced.
+    const conflictCheckKeys=changedSectionKeys.filter(key=>key!=='logs');
+    if(conflictCheckKeys.length){
+      const {data:remoteRows,error:remoteReadError}=await supabaseClient.from('app_state_sections').select('section_key,payload').in('section_key',conflictCheckKeys);
+      if(remoteReadError)throw remoteReadError;
+      const remoteMap=new Map((remoteRows||[]).map(row=>[String(row.section_key),row.payload]));
+      for(const key of conflictCheckKeys){
+        const base=Object.prototype.hasOwnProperty.call(previousPayload,key)?previousPayload[key]:undefined;
+        const remote=remoteMap.get(key),incomingValue=changedIncoming[key];
+        const conflict=findCloudMergeConflict(base,remote,incomingValue,key);
+        if(conflict)throw new Error(`Конфликт одновременного редактирования (${conflict}). Серверная версия сохранена; обновите данные и повторите действие.`);
+      }
+    }
+  }
   const [servicesJson,ordersJson,mergeResult]=await Promise.all([
     persistNormalizedCollection('services',state.services||[],'service',lastCloudServicesJson),
     persistNormalizedCollection('orders',state.deliveries||[],'order',lastCloudOrdersJson),
@@ -1600,32 +1703,61 @@ async function pushCloudStateAttempt(){
   if(mergeResult?.error)throw mergeResult.error;
   if(stateChanged){
     const merged=mergeResult?.data;
-    if(merged&&typeof merged==='object'){
-      lastCloudStatePayload=JSON.parse(JSON.stringify(merged));
-      applyCloudStatePayload(merged);
-    }else lastCloudStatePayload=JSON.parse(JSON.stringify(incoming));
+    if(!merged||typeof merged!=='object'||Array.isArray(merged))throw new Error('Supabase вернул некорректное подтверждение сохранения разделов');
+    for(const key of changedSectionKeys){
+      if(!Object.prototype.hasOwnProperty.call(merged,key))throw new Error(`Supabase не подтвердил раздел «${key}»`);
+    }
+    // Adopt server-side edits only for sections that have not changed locally
+    // since this request snapshot. This preserves concurrent local work while
+    // allowing independent edits from other users to become visible.
+    const currentNow=cloudSafeState();
+    const safeKeys=['deliveryArchive','sales','salesArchive','walletRows','walletLastUpdated','walletArchive','deliveryCategories','reportBindings','logs','groups','permissions','siteSettings','eventSettings','announcements','tabOrders'];
+    safeKeys.forEach(key=>{if(Object.prototype.hasOwnProperty.call(merged,key)&&stableCloudStringify(currentNow[key])===stableCloudStringify(incoming[key]))state[key]=merged[key]});
+    lastCloudStatePayload=JSON.parse(JSON.stringify(merged));
   }
   lastCloudServicesJson=servicesJson;
   lastCloudOrdersJson=ordersJson;
   resetAuditSnapshot();
   return true;
 }
-async function pushCloudStateNow(){
-  let lastError=null;
-  for(let attempt=1;attempt<=SUPABASE_MAX_ATTEMPTS;attempt++){
+function pushCloudStateNow(){
+  cloudSaveDirty=true;
+  if(cloudSavePromise)return cloudSavePromise;
+  cloudSavePromise=(async()=>{
+    let passes=0;
     try{
-      const saved=await pushCloudStateAttempt();
-      if(!saved) throw new Error('Supabase не подтвердил сохранение');
-      supabaseRetryNoticeShown=false;
+      while(cloudSaveDirty&&passes<10){
+        cloudSaveDirty=false;
+        passes++;
+        let lastError=null,saved=false;
+        for(let attempt=1;attempt<=SUPABASE_MAX_ATTEMPTS;attempt++){
+          try{
+            saved=await pushCloudStateAttempt();
+            if(!saved)throw new Error('Supabase не подтвердил сохранение');
+            lastError=null;
+            supabaseRetryNoticeShown=false;
+            break;
+          }catch(error){
+            lastError=error;
+            console.warn(`Supabase save attempt ${attempt}/${SUPABASE_MAX_ATTEMPTS} failed:`,error);
+            if(attempt<SUPABASE_MAX_ATTEMPTS)await waitForSupabaseRetry();
+          }
+        }
+        if(lastError)throw lastError;
+      }
+      if(cloudSaveDirty){
+        setTimeout(()=>pushCloudStateNow().catch(error=>console.error('Deferred Supabase save failed:',error)),250);
+        throw new Error('Очередь сохранения перегружена; изменения оставлены в очереди на повторную отправку');
+      }
       return true;
     }catch(error){
-      lastError=error;
-      console.warn(`Supabase save attempt ${attempt}/${SUPABASE_MAX_ATTEMPTS} failed:`,error);
-      if(attempt<SUPABASE_MAX_ATTEMPTS) await waitForSupabaseRetry();
+      setRealtimeIndicator('error','Ошибка синхронизации');
+      throw supabaseConnectionError();
+    }finally{
+      cloudSavePromise=null;
     }
-  }
-  setRealtimeIndicator('error','Ошибка синхронизации');
-  throw supabaseConnectionError();
+  })();
+  return cloudSavePromise;
 }
 const PENDING_SYNC_KEY='av_pending_sync_v1';
 const SYNC_HISTORY_KEY='av_sync_history_v1';
@@ -1637,10 +1769,11 @@ function readSyncHistory(){try{return (JSON.parse(localStorage.getItem(SYNC_HIST
 function writeSyncHistory(items){safeLocalStorageSetItem(SYNC_HISTORY_KEY,JSON.stringify(items.filter(syncAgeIsValid).sort((a,b)=>Number(b.createdAt)-Number(a.createdAt)).slice(0,300)))}
 function queuePendingSync(reason='Изменения приложения'){if(!state.user)return;const items=readPendingSync();const last=(state.logs||[])[0]||{};const now=Date.now();const item={id:'sync-'+now+'-'+Math.random().toString(36).slice(2,7),createdAt:now,user:state.user.name||state.user.login,action:last.action||'Изменение данных',summary:[last.object,last.details].filter(Boolean).join(' — ')||reason,status:'Ожидает отправления',reason:!navigator.onLine?'Нет подключения к интернету':String(reason||'Сервер временно недоступен'),attempts:0};items.unshift(item);writePendingSync(items);renderPendingSyncBadge()}
 function renderPendingSyncBadge(){const items=readPendingSync();const label=document.getElementById('realtimeSyncLabel');if(!label)return;if(items.length){label.textContent=`Ожидают отправки: ${items.length}`;return}if(!navigator.onLine)setRealtimeIndicator('offline','Нет связи');else if(supabaseClient&&cloudReady)setRealtimeIndicator('live','В реальном времени')}
-async function flushPendingSync(){if(pendingSyncInProgress||!state.user||!supabaseClient||!cloudReady||!navigator.onLine)return;const items=readPendingSync();if(!items.length){renderPendingSyncBadge();return}pendingSyncInProgress=true;const startedAt=Date.now();try{const synced=await pushCloudStateNow();if(!synced)throw new Error('Синхронизация пока недоступна');const sentIds=new Set(items.map(x=>x.id));writePendingSync(readPendingSync().filter(x=>!sentIds.has(x.id)));const sent=items.map(x=>({...x,status:'Отправлено',reason:'',sentAt:Date.now()}));writeSyncHistory([...sent,...readSyncHistory()]);state.logs.unshift({id:Date.now()+'-'+Math.random().toString(36).slice(2,7),user:state.user?.name||state.user?.login||'Система',action:'Актуализация локальных данных',object:`Отправлено изменений: ${sent.length}`,service:'',details:sent.map(x=>x.summary||x.action).filter(Boolean).join('; ').slice(0,1800),date:new Date().toLocaleString('ru-RU'),ip:currentDeviceInfo.ip||'',deviceId:currentDeviceInfo.deviceId||getPersistentDeviceId(),browser:currentDeviceInfo.browser||getBrowserDisplayName(),deviceType:currentDeviceInfo.deviceType||getDeviceDisplayInfo().deviceType,deviceName:currentDeviceInfo.deviceName||getDeviceDisplayInfo().deviceName});if(state.logs.length>STORAGE_LOG_LIMIT)state.logs.length=STORAGE_LOG_LIMIT;safeLocalStorageSetItem('av_logs',JSON.stringify((state.logs||[]).slice(0,STORAGE_LOG_LIMIT)));try{await pushCloudStateNow()}catch(logError){console.warn('Данные синхронизированы, но запись журнала пока не отправлена:',logError)}setRealtimeIndicator('live','В реальном времени');renderPendingSyncBadge()}catch(e){const message=String(e?.message||e||'Неизвестная ошибка');const current=readPendingSync().map(x=>({...x,attempts:Number(x.attempts||0)+1,lastAttemptAt:Date.now(),status:'Ожидает отправления',reason:message}));writePendingSync(current);console.warn('Pending sync still waiting:',e);setRealtimeIndicator('error','Ошибка синхронизации');renderPendingSyncBadge()}finally{pendingSyncInProgress=false;if(Date.now()-startedAt>0&&document.getElementById('modalBox')?.innerHTML.includes('Синхронизация изменений'))showSyncDetails()}}
-function pushCloudState(){if(!state.user)return;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(async()=>{if(!state.user)return;try{await pushCloudStateNow();if(readPendingSync().length)await flushPendingSync()}catch(e){console.error('Supabase save failed after retries',e);setRealtimeIndicator('error','Ошибка синхронизации');if(!supabaseRetryNoticeShown){supabaseRetryNoticeShown=true;alert('Не удалось выполнить действие из-за проблем с подключением к Supabase. Попробуйте снова.')}}},250)}
+async function flushPendingSync(force=false){if(pendingSyncInProgress||!state.user||!supabaseClient||!cloudReady||!navigator.onLine)return;const items=readPendingSync();if(!items.length){renderPendingSyncBadge();return}if(!force&&items.every(x=>Number(x.attempts||0)>=8)){renderPendingSyncBadge();return}pendingSyncInProgress=true;const startedAt=Date.now();try{const synced=await pushCloudStateNow();if(!synced)throw new Error('Синхронизация пока недоступна');const sentIds=new Set(items.map(x=>x.id));writePendingSync(readPendingSync().filter(x=>!sentIds.has(x.id)));const sent=items.map(x=>({...x,status:'Отправлено',reason:'',sentAt:Date.now()}));writeSyncHistory([...sent,...readSyncHistory()]);state.logs.unshift({id:Date.now()+'-'+Math.random().toString(36).slice(2,7),user:state.user?.name||state.user?.login||'Система',action:'Актуализация локальных данных',object:`Отправлено изменений: ${sent.length}`,service:'',details:sent.map(x=>x.summary||x.action).filter(Boolean).join('; ').slice(0,1800),date:new Date().toLocaleString('ru-RU'),ip:currentDeviceInfo.ip||'',deviceId:currentDeviceInfo.deviceId||getPersistentDeviceId(),browser:currentDeviceInfo.browser||getBrowserDisplayName(),deviceType:currentDeviceInfo.deviceType||getDeviceDisplayInfo().deviceType,deviceName:currentDeviceInfo.deviceName||getDeviceDisplayInfo().deviceName});if(state.logs.length>STORAGE_LOG_LIMIT)state.logs.length=STORAGE_LOG_LIMIT;safeLocalStorageSetItem('av_logs',JSON.stringify((state.logs||[]).slice(0,STORAGE_LOG_LIMIT)));try{await pushCloudStateNow()}catch(logError){console.warn('Данные синхронизированы, но запись журнала пока не отправлена:',logError)}setRealtimeIndicator('live','В реальном времени');renderPendingSyncBadge()}catch(e){const message=String(e?.message||e||'Неизвестная ошибка');const current=readPendingSync().map(x=>({...x,attempts:Number(x.attempts||0)+1,lastAttemptAt:Date.now(),status:'Ожидает отправления',reason:message}));writePendingSync(current);console.warn('Pending sync still waiting:',e);setRealtimeIndicator('error','Ошибка синхронизации');renderPendingSyncBadge()}finally{pendingSyncInProgress=false;if(Date.now()-startedAt>0&&document.getElementById('modalBox')?.innerHTML.includes('Синхронизация изменений'))showSyncDetails()}}
+function pushCloudState(){if(!state.user)return;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(async()=>{if(!state.user)return;try{await pushCloudStateNow();if(readPendingSync().length)await flushPendingSync()}catch(e){console.error('Supabase save failed after retries',e);queuePendingSync(String(e?.message||'Ошибка сохранения'));setRealtimeIndicator('error','Ошибка синхронизации');if(!supabaseRetryNoticeShown){supabaseRetryNoticeShown=true;alert('Не удалось подтвердить сохранение в Supabase. Изменения оставлены локально и добавлены в очередь повторной отправки.')}}},250)}
 window.addEventListener('online',()=>{setRealtimeIndicator('syncing','Восстановление связи…');setTimeout(()=>flushPendingSync(),300)});window.addEventListener('offline',()=>{setRealtimeIndicator('offline','Нет связи');renderPendingSyncBadge()});
-function showSyncDetails(){const pending=readPendingSync(),history=readSyncHistory();const all=[...pending,...history].sort((a,b)=>Number(b.createdAt)-Number(a.createdAt));openModal();document.getElementById('modalBox').innerHTML=`<div class="modal-head"><h2>Синхронизация изменений</h2><button class="btn" onclick="closeModal()">Закрыть</button></div><p class="muted">История и ожидающие изменения хранятся локально в этом браузере до 32 часов. При восстановлении соединения приложение повторит отправку.</p><div class="table-wrap"><table><thead><tr><th>Время</th><th>Пользователь</th><th>Действие</th><th>Информация</th><th>Статус</th><th>Причина / попытки</th></tr></thead><tbody>${all.map(x=>`<tr><td>${esc(new Date(x.createdAt).toLocaleString('ru-RU'))}</td><td>${esc(x.user||'—')}</td><td>${esc(x.action||'Изменение')}</td><td>${esc(x.summary||'')}</td><td>${esc(x.status||'Ожидает отправления')}</td><td>${esc([x.reason,x.attempts?`Попыток: ${x.attempts}`:''].filter(Boolean).join(' · ')||'—')}</td></tr>`).join('')||'<tr><td colspan="6">Нет ожидающих изменений</td></tr>'}</tbody></table></div><div style="display:flex;gap:8px;margin-top:14px"><button class="btn primary" onclick="flushPendingSync()">Повторить отправку</button></div>`}
+setInterval(()=>{if(state.user&&readPendingSync().length)flushPendingSync()},60000);
+function showSyncDetails(){const pending=readPendingSync(),history=readSyncHistory();const all=[...pending,...history].sort((a,b)=>Number(b.createdAt)-Number(a.createdAt));openModal();document.getElementById('modalBox').innerHTML=`<div class="modal-head"><h2>Синхронизация изменений</h2><button class="btn" onclick="closeModal()">Закрыть</button></div><p class="muted">История и ожидающие изменения хранятся локально в этом браузере до 32 часов. При восстановлении соединения приложение повторит отправку.</p><div class="table-wrap"><table><thead><tr><th>Время</th><th>Пользователь</th><th>Действие</th><th>Информация</th><th>Статус</th><th>Причина / попытки</th></tr></thead><tbody>${all.map(x=>`<tr><td>${esc(new Date(x.createdAt).toLocaleString('ru-RU'))}</td><td>${esc(x.user||'—')}</td><td>${esc(x.action||'Изменение')}</td><td>${esc(x.summary||'')}</td><td>${esc(x.status||'Ожидает отправления')}</td><td>${esc([x.reason,x.attempts?`Попыток: ${x.attempts}`:''].filter(Boolean).join(' · ')||'—')}</td></tr>`).join('')||'<tr><td colspan="6">Нет ожидающих изменений</td></tr>'}</tbody></table></div><div style="display:flex;gap:8px;margin-top:14px"><button class="btn primary" onclick="flushPendingSync(true)">Повторить отправку</button></div>`}
 
 const FIXED_ACCOUNTS={
   Haier:{name:'Haier',group:'Продажи',permissions:['service.view','service.create','service.print','service.send','service.delete','delivery.view','delivery.create','delivery.print','delivery.send','delivery.delete','sales.view','sales.create','sales.delete','wallet.view']},
@@ -1737,7 +1870,7 @@ function auditHumanValue(value,exists=true){if(!exists)return '— (ранее �
 function viewAuditLog(logId){const item=(state.logs||[]).find(x=>String(x.id)===String(logId));if(!item||!Array.isArray(item.changes))return;const canRestore=isSiteOwner()&&Date.now()<=Number(item.restoreUntil||0)&&item.changes.some(ch=>ch.restorable!==false);openModal();document.getElementById('modalBox').innerHTML=`<div class="modal-head"><div><h2>История изменений</h2><div class="muted">${esc(auditHumanLabel(item.object||'Данные приложения'))} · ${esc(item.user||'')} · ${esc(item.date||'')}</div></div><button class="btn" onclick="closeModal()">Закрыть</button></div><div class="audit-meta-grid"><div><span>Пользователь</span><b>${esc(item.user||'—')}</b></div><div><span>IP-адрес</span><b>${esc(item.ip||'—')}</b></div><div><span>Браузер</span><b>${esc(item.browser||'—')}</b></div><div><span>Устройство</span>${deviceOriginLabel(item)}<b>${esc(item.deviceName||'Тип устройства не записан')}</b>${deviceIdDisplay(item)}</div></div><div class="audit-scroll-wrap"><table class="audit-diff-table"><thead><tr><th>Что изменилось</th><th>Было</th><th>Стало</th></tr></thead><tbody>${item.changes.map(ch=>{const beforeValue=ch.op==='delete'?ch.beforeItem:ch.before,afterValue=ch.op==='insert'?ch.afterItem:ch.after,beforeExists=ch.op==='insert'?false:ch.op==='delete'?true:ch.beforeExists,afterExists=ch.op==='insert'?true:ch.op==='delete'?false:ch.afterExists;return `<tr><td><b>${esc(auditHumanPath(ch.path,ch))}</b>${ch.restorable===false?'<small class="audit-no-restore">Восстановление недоступно</small>':''}</td><td><pre>${esc(auditHumanValue(beforeValue,beforeExists))}</pre></td><td><pre>${esc(auditHumanValue(afterValue,afterExists))}</pre></td></tr>`}).join('')}</tbody></table></div><div class="audit-footnote">${canRestore?'Можно восстановить прежние значения полей, которые с тех пор не менялись.':'Восстановление доступно владельцу в течение 7 дней, если значения не были изменены повторно.'}</div>${canRestore?`<div class="form-actions"><button class="btn primary" onclick="restoreAuditLog('${esc(String(item.id))}')">Восстановить прежние значения</button></div>`:''}`}
 
 async function restoreAuditLog(logId){if(!isSiteOwner()){alert('Восстанавливать изменения может только владелец.');return}const item=(state.logs||[]).find(x=>String(x.id)===String(logId));if(!item||!Array.isArray(item.changes)||Date.now()>Number(item.restoreUntil||0)){alert('Срок восстановления истёк или запись недоступна.');return}if(!confirm('Восстановить прежние значения только тех полей, которые не были изменены повторно? Более поздние изменения будут сохранены.'))return;let restored=0,conflicts=0;const userGroups=new Map();for(const ch of item.changes){if(ch.path?.[0]==='device_access_rules'){if(ch.restorable===false){conflicts++;continue}try{const ruleId=String(ch.id?.id||'');if(ch.op==='insert'){const {data:currentRule,error:readError}=await supabaseClient.from('device_access_rules').select('*').eq('id',ruleId).maybeSingle();if(readError)throw readError;if(!currentRule){restored++;continue}if(!auditSame(auditClone(currentRule),auditClone(ch.afterItem))){conflicts++;continue}const {error}=await supabaseClient.from('device_access_rules').delete().eq('id',ruleId);if(error)throw error;restored++;}else if(ch.op==='delete'){const {data:currentRule,error:readError}=await supabaseClient.from('device_access_rules').select('id').eq('id',ruleId).maybeSingle();if(readError)throw readError;if(currentRule){restored++;continue}const {error}=await supabaseClient.from('device_access_rules').insert(ch.beforeItem);if(error)throw error;restored++;}else conflicts++;}catch(e){console.warn('Access rule restore failed',e);conflicts++;}continue}if(ch.path?.[0]==='users'){const ident=ch.path?.[1],field=ch.path?.[2];if(ch.op!=='set'||ch.path.length!==3||!ident?.id||!['login','name','group','status','permissions'].includes(field)||ch.restorable===false){conflicts++;continue}const uid=String(ident.id);if(!userGroups.has(uid))userGroups.set(uid,[]);userGroups.get(uid).push(ch);continue}if(auditApplyChange(ch))restored++;else conflicts++;}for(const [uid,changes] of userGroups){const current=state.users.find(u=>String(u.id)===uid);if(!current){conflicts+=changes.length;continue}const target={...current};let applied=0,skipped=0;for(const ch of changes){const field=ch.path[2],exists=Object.prototype.hasOwnProperty.call(current,field),value=current[field];if(ch.beforeExists&&exists&&auditSame(value,ch.before)){continue}const matchesAfter=ch.afterExists?(exists&&auditSame(value,ch.after)):!exists;if(!matchesAfter){skipped++;continue}if(ch.beforeExists)target[field]=auditClone(ch.before);else delete target[field];applied++;}if(!applied){conflicts+=skipped;continue}try{const result=await adminUserAction({action:'update',userId:uid,login:target.login,name:target.name,group:target.group,status:target.status,permissions:Array.isArray(target.permissions)?target.permissions:[]});const index=state.users.findIndex(u=>String(u.id)===uid);if(index>=0)state.users[index]={...state.users[index],...result.user};if(state.user&&String(state.user.id)===uid){state.user={...state.user,...result.user};const sideName=document.getElementById('sideName'),sideRole=document.getElementById('sideRole');if(sideName)sideName.textContent=state.user.name||'';if(sideRole)sideRole.textContent=state.user.group||''}restored+=applied;conflicts+=skipped}catch(e){console.error('User profile restore failed',e);conflicts+=changes.length;}}log('Восстановление изменений',item.object||'Документ','',`Восстановлено полей: ${restored}; пропущено (конфликт, учётная запись или большой файл): ${conflicts}`);closeModal();if(document.getElementById('logsTable'))filterLogs();alert(`Восстановлено: ${restored}. Пропущено (конфликт, учётная запись или большой файл): ${conflicts}.`)}
-function save(){captureAuditChanges();safeLocalStorageSetItem('av_tab_orders',JSON.stringify(state.tabOrders||{}));safeLocalStorageSetItem('av_announcements',JSON.stringify(state.announcements||[]));safeLocalStorageSetItem('av_event_settings',JSON.stringify(state.eventSettings||{active:false,prizes:['','',''],fields:{}}));safeLocalStorageSetItem('av_services',JSON.stringify(state.services));safeLocalStorageSetItem('av_deliveries',JSON.stringify(state.deliveries));safeLocalStorageSetItem('av_delivery_archive',JSON.stringify(state.deliveryArchive||[]));safeLocalStorageSetItem('av_sales',JSON.stringify(state.sales));safeLocalStorageSetItem('av_sales_archive',JSON.stringify(state.salesArchive||[]));safeLocalStorageSetItem('av_wallet_rows',JSON.stringify(state.walletRows));safeLocalStorageSetItem('av_wallet_archive',JSON.stringify(state.walletArchive||[]));safeLocalStorageSetItem('av_delivery_categories',JSON.stringify(state.deliveryCategories||[]));safeLocalStorageSetItem('av_delivery_report_bindings',JSON.stringify(state.reportBindings||{}));safeLocalStorageSetItem('av_site_settings',JSON.stringify(state.siteSettings||{requireDeliveryCategories:false,deliveryNotificationsEnabled:true}));safeLocalStorageSetItem('av_logs',JSON.stringify((state.logs||[]).slice(0,STORAGE_LOG_LIMIT)));safeLocalStorageSetItem('av_users',JSON.stringify((state.users||[]).map(({password,...u})=>u)));safeLocalStorageSetItem('av_groups',JSON.stringify(state.groups));safeLocalStorageSetItem('av_permissions',JSON.stringify(state.permissions));pushCloudState()}
+function save(){localMutationVersion++;captureAuditChanges();safeLocalStorageSetItem('av_tab_orders',JSON.stringify(state.tabOrders||{}));safeLocalStorageSetItem('av_announcements',JSON.stringify(state.announcements||[]));safeLocalStorageSetItem('av_event_settings',JSON.stringify(state.eventSettings||{active:false,prizes:['','',''],fields:{}}));safeLocalStorageSetItem('av_services',JSON.stringify(state.services));safeLocalStorageSetItem('av_deliveries',JSON.stringify(state.deliveries));safeLocalStorageSetItem('av_delivery_archive',JSON.stringify(state.deliveryArchive||[]));safeLocalStorageSetItem('av_sales',JSON.stringify(state.sales));safeLocalStorageSetItem('av_sales_archive',JSON.stringify(state.salesArchive||[]));safeLocalStorageSetItem('av_wallet_rows',JSON.stringify(state.walletRows));safeLocalStorageSetItem('av_wallet_archive',JSON.stringify(state.walletArchive||[]));safeLocalStorageSetItem('av_delivery_categories',JSON.stringify(state.deliveryCategories||[]));safeLocalStorageSetItem('av_delivery_report_bindings',JSON.stringify(state.reportBindings||{}));safeLocalStorageSetItem('av_site_settings',JSON.stringify(state.siteSettings||{requireDeliveryCategories:false,deliveryNotificationsEnabled:true}));safeLocalStorageSetItem('av_logs',JSON.stringify((state.logs||[]).slice(0,STORAGE_LOG_LIMIT)));safeLocalStorageSetItem('av_users',JSON.stringify((state.users||[]).map(({password,...u})=>u)));safeLocalStorageSetItem('av_groups',JSON.stringify(state.groups));safeLocalStorageSetItem('av_permissions',JSON.stringify(state.permissions));pushCloudState()}
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[m]))}
 function num(v){return Number(String(v??'').replace(/\s/g,'').replace(',','.'))||0}
 function auditRootsForAction(action,object){
@@ -1822,23 +1955,26 @@ async function refreshFromRealtime(){
  realtimeRefreshBusy=true;setRealtimeIndicator('syncing','Обновление…');
  try{
   const reasons=[...pendingRealtimeReasons];pendingRealtimeReasons.clear();
+  const requestMutationVersion=localMutationVersion;
   const page=document.querySelector('.nav button.active')?.dataset.page;
   const keepPrintableDocumentOpen=!!document.querySelector('.doc-toolbar')&&!!document.querySelector('.document-page');
-  if(!reasons.length||reasons.includes('app_state_sections')||reasons.includes('app_state_legacy'))await loadCloudState();
+  let remoteApplied=false;
+  if(!reasons.length||reasons.includes('app_state_sections')||reasons.includes('app_state_legacy'))remoteApplied=(await refreshCloudStateSafely(requestMutationVersion))||remoteApplied;
   if(!reasons.length||reasons.includes('services')||reasons.includes('orders')){
-   if(reasons.includes('services')&&!reasons.includes('orders')){
+   if((!reasons.length||reasons.includes('services'))&&requestMutationVersion===localMutationVersion&&(lastCloudServicesJson===null||JSON.stringify(state.services)===lastCloudServicesJson)){
     const {data,error}=await supabaseClient.from('services').select('id,service_number,created_by,created_at,updated_at,payload').order('created_at',{ascending:false});if(error)throw error;
-    state.services=(data||[]).map(row=>({...((row.payload&&typeof row.payload==='object')?row.payload:{}),id:row.payload?.id!==undefined?row.payload.id:row.id}));lastCloudServicesJson=JSON.stringify(state.services);
-   }else if(reasons.includes('orders')&&!reasons.includes('services')){
+    if(requestMutationVersion===localMutationVersion){state.services=(data||[]).map(row=>({...((row.payload&&typeof row.payload==='object')?row.payload:{}),id:row.payload?.id!==undefined?row.payload.id:row.id}));lastCloudServicesJson=JSON.stringify(state.services);remoteApplied=true;}
+   }
+   if((!reasons.length||reasons.includes('orders'))&&requestMutationVersion===localMutationVersion&&(lastCloudOrdersJson===null||JSON.stringify(state.deliveries)===lastCloudOrdersJson)){
     const {data,error}=await supabaseClient.from('orders').select('id,order_number,status,created_by,created_at,updated_at,payload').order('created_at',{ascending:false});if(error)throw error;
-    state.deliveries=(data||[]).map(row=>({...((row.payload&&typeof row.payload==='object')?row.payload:{}),id:row.payload?.id!==undefined?row.payload.id:row.id,status:row.status||row.payload?.status||'Ожидает'}));lastCloudOrdersJson=JSON.stringify(state.deliveries);
-   }else await loadCloudCollections();
+    if(requestMutationVersion===localMutationVersion){state.deliveries=(data||[]).map(row=>({...((row.payload&&typeof row.payload==='object')?row.payload:{}),id:row.payload?.id!==undefined?row.payload.id:row.id,status:row.status||row.payload?.status||'Ожидает'}));lastCloudOrdersJson=JSON.stringify(state.deliveries);remoteApplied=true;}
+   }
   }
-  if(reasons.includes('profiles'))await syncCloudProfiles();
-  if(reasons.includes('template_asset'))await loadTemplateBackgroundCloud(true);
+  if(reasons.includes('profiles')&&requestMutationVersion===localMutationVersion){await syncCloudProfiles();remoteApplied=true;}
+  if(reasons.includes('template_asset')&&requestMutationVersion===localMutationVersion){await loadTemplateBackgroundCloud(true);remoteApplied=true;}
   persistRealtimeSnapshot();realtimeLastEventAt=Date.now();setRealtimeIndicator('live','В реальном времени');
   if(page&&!keepPrintableDocumentOpen)render(page);
-  resetAuditSnapshot();
+  if(remoteApplied&&requestMutationVersion===localMutationVersion)resetAuditSnapshot();
   if(page==='serviceAct'||page==='productOrders')setTimeout(checkDeliveryNotifications,80);
  }catch(e){console.warn('Realtime refresh failed:',e);setRealtimeIndicator('error','Ошибка синхронизации');}
  finally{realtimeRefreshBusy=false;if(pendingRealtimeReasons.size){clearTimeout(realtimeRefreshTimer);realtimeRefreshTimer=setTimeout(refreshFromRealtime,180);}}
@@ -3644,7 +3780,7 @@ function renderProductOrders(c){
  c.innerHTML=`<div class="page-head"><div><h1>Заказ товара</h1><div class="muted">Всего заказов: ${(productOrders().length)}/${productOrderLimit()}. Сначала идут заказы «Ожидание», внутри них сортировка по «Откуда», коду и дате создания (новые выше). Остальные статусы — по дате создания (новые выше). Новые заявки первые 30 секунд видны только создателю.</div></div>${can('productOrder.create')?'<button class="btn primary" onclick="openProductOrderForm()">＋ Заказать товар</button>':''}</div><div class="table-card"><div class="toolbar"><input id="productOrderSearch" placeholder="Поиск по коду, магазину, причине, создателю..." oninput="filterProductOrders()"><select id="productOrderStatus" onchange="filterProductOrders()"><option value="">Все статусы</option><option>Ожидание</option><option>Заказано</option><option>Отказано</option></select>${processor?'<button class="btn" onclick="getSelectedOrderCodes()">Получить данные</button><button class="btn primary" onclick="processSelectedOrders()">Заказано</button><button class="btn danger" onclick="rejectSelectedOrders()">Отклонить</button>':''}</div><div id="productOrdersTable"></div></div>`;filterProductOrders();
 }
 function openProductOrderForm(){if(!requirePermission('productOrder.create'))return;if(!prepareProductOrderCapacity())return;document.getElementById('modalBox').innerHTML=`<div class="modal-head"><h2>Заказать товар</h2><button class="btn" onclick="closeModal()">✕</button></div><form onsubmit="createProductOrder(event)"><label class="field"><span>Код товара *</span><input name="code" required maxlength="100" autocomplete="off"></label><label class="field"><span>Откуда заказать *</span><select name="storeChoice" id="productOrderStoreChoice" required onchange="toggleProductOrderManualStore(this.value)"><option value="">Выберите вариант</option>${siteSettings().productOrderCategories.map(x=>`<option value="${esc(x)}">${esc(x)}</option>`).join('')}<option value="__manual__">Ручной ввод</option></select></label><label class="field" id="productOrderManualStoreWrap" style="display:none"><span>Укажите, откуда заказать *</span><input name="storeManual" id="productOrderManualStore" maxlength="160" placeholder="Название магазина / поставщика"></label><label class="field"><span>Зачем заказывает *</span><textarea name="reason" required rows="3" maxlength="1000"></textarea></label><label class="check"><input type="checkbox" name="supplierCalled"> Позвонили поставщику</label><div class="form-actions"><button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Создать заказ</button></div></form>`;openModal()}
-function createProductOrder(e){e.preventDefault();if(!requirePermission('productOrder.create'))return;if(!prepareProductOrderCapacity())return;const f=new FormData(e.target),login=String(state.user.login).toLowerCase(),all=productOrders();const storeChoice=String(f.get('storeChoice')||'').trim(),store=storeChoice==='__manual__'?String(f.get('storeManual')||'').trim():storeChoice;if(!storeChoice||storeChoice==='__manual__'&&!store){alert('Выберите, откуда заказать, или заполните ручной ввод.');return}const now=Date.now(),o={id:'po-'+now+'-'+Math.random().toString(36).slice(2,7),code:String(f.get('code')||'').trim(),store:store.toLocaleUpperCase('ru-RU'),reason:String(f.get('reason')||'').trim(),supplierCalled:f.has('supplierCalled'),createdBy:login,createdByName:state.user.name||login,createdAt:now,status:'Ожидание',statusAt:null,reasonForRejection:'',selected:false};if(!o.code||!o.reason)return;all.unshift(o);notifyProductOrderProcessors(o);save();log('Создание заказа товара',o.code,o.code,'Создан заказ товара; уведомлены пользователи с правом обработки заказов');closeModal();renderProductOrders(document.getElementById('content'))}
+async function createProductOrder(e){e.preventDefault();if(!requirePermission('productOrder.create'))return;if(!prepareProductOrderCapacity())return;const form=e.target;if(form.dataset.submitting==='1')return;const f=new FormData(form),login=String(state.user.login).toLowerCase(),all=productOrders();const storeChoice=String(f.get('storeChoice')||'').trim(),store=storeChoice==='__manual__'?String(f.get('storeManual')||'').trim():storeChoice;if(!storeChoice||storeChoice==='__manual__'&&!store){alert('Выберите, откуда заказать, или заполните ручной ввод.');return}const now=Date.now(),id=String(form.dataset.requestId||(form.dataset.requestId='po-'+now+'-'+Math.random().toString(36).slice(2,7))),existing=all.find(item=>String(item.id)===id),o={...(existing||{}),id,code:String(f.get('code')||'').trim(),store:store.toLocaleUpperCase('ru-RU'),reason:String(f.get('reason')||'').trim(),supplierCalled:f.has('supplierCalled'),createdBy:login,createdByName:state.user.name||login,createdAt:existing?.createdAt||now,status:existing?.status||'Ожидание',statusAt:existing?.statusAt||null,reasonForRejection:existing?.reasonForRejection||'',selected:false};if(!o.code||!o.reason)return;form.dataset.submitting='1';const submit=form.querySelector('button[type="submit"]');if(submit){submit.disabled=true;submit.textContent='Сохранение…'}try{siteSettings().productOrders=productOrders().filter(item=>String(item.id)!==id);siteSettings().productOrders.unshift(o);state.announcements=(state.announcements||[]).filter(item=>String(item.id)!=='ann-po-new-'+id);notifyProductOrderProcessors(o);save();await pushCloudStateNow();const {data,error}=await supabaseClient.from('app_state_sections').select('payload').eq('section_key','siteSettings').maybeSingle();if(error)throw error;const persisted=Array.isArray(data?.payload?.productOrders)?data.payload.productOrders:[];if(!persisted.some(item=>String(item.id)===id))throw new Error('Заказ не найден в подтверждённом серверном состоянии');log('Создание заказа товара',o.code,o.code,'Создан заказ товара; уведомлены пользователи с правом обработки заказов');closeModal();renderProductOrders(document.getElementById('content'));}catch(error){console.error('Product order creation failed:',error);const check=await supabaseClient?.from('app_state_sections').select('payload').eq('section_key','siteSettings').maybeSingle().catch(()=>null);const exists=Array.isArray(check?.data?.payload?.productOrders)&&check.data.payload.productOrders.some(item=>String(item.id)===id);if(exists){closeModal();renderProductOrders(document.getElementById('content'));return;}siteSettings().productOrders=productOrders().filter(item=>String(item.id)!==id);state.announcements=(state.announcements||[]).filter(item=>String(item.id)!=='ann-po-new-'+id);save();form.dataset.submitting='0';if(submit){submit.disabled=false;submit.textContent='Создать заказ'}alert('Не удалось подтвердить сохранение заказа в Supabase. Форма оставлена открытой. Повторная отправка использует тот же идентификатор. Причина: '+String(error?.message||error));}}
 function productOrderLimit(){return Math.max(1,Math.floor(Number(siteSettings().productOrderLimit)||500))}
 function removeProductOrderNotifications(ids){const keys=new Set((Array.isArray(ids)?ids:[ids]).map(x=>String(x)));if(!Array.isArray(state.announcements))return;state.announcements=state.announcements.filter(a=>{const linked=String(a?.productOrderId||'');if(linked&&keys.has(linked))return false;const aid=String(a?.id||'');return ![...keys].some(id=>aid==='ann-po-new-'+id)})}
 function prepareProductOrderCapacity(){const cfg=siteSettings(),all=productOrders(),limit=productOrderLimit();if(all.length<limit)return true;const count=Math.max(1,Math.floor(Number(cfg.productOrderCleanupCount)||10)),statuses=Array.isArray(cfg.productOrderCleanupStatuses)?cfg.productOrderCleanupStatuses:['Заказано','Отказано'];const eligible=all.filter(o=>statuses.includes(String(o.status||''))).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0));if(eligible.length<count){alert('Достигнут лимит заказов ('+limit+'). Для автоматической очистки выбрано '+count+' заказов, но со статусами «'+statuses.join('», «')+'» найдено только '+eligible.length+'. Измените настройки очистки или удалите заказы вручную.');return false}const ids=new Set(eligible.slice(0,count).map(o=>String(o.id)));cfg.productOrders=all.filter(o=>!ids.has(String(o.id)));removeProductOrderNotifications([...ids]);save();log('Автоматическая очистка заказов товара','Удалено',String(ids.size),'Статусы: '+statuses.join(', '));if(cfg.productOrders.length>=limit){alert('После очистки лимит всё ещё достигнут. Увеличьте лимит или количество удаляемых заказов.');return false}return true}
@@ -3702,7 +3838,7 @@ function notifyProductOrderProcessors(o){const creator=String(o.createdBy||'').t
 function notifyProductOrder(o,status,reason=''){const creator=String(o?.createdBy||'').trim().toLowerCase();if(!creator)return;const msg=status==='Заказано'?`Ваш заказ товара ${o.code} заказан.`:`Ваш заказ товара ${o.code} отклонён.${reason?' Причина: '+reason:''}`;if(!Array.isArray(state.announcements))state.announcements=[];const n={id:'ann-po-'+Date.now()+'-'+Math.random().toString(36).slice(2,6),productOrderId:String(o.id||''),message:msg,image:'assets/product-order-notice.png',recipients:[creator],targetLabel:o.createdByName||o.createdBy,createdAt:Date.now(),createdBy:state.user?.login||'Система',readBy:[],readAt:{},orderNotification:true,productOrderStatusNotification:true};state.announcements.unshift(n)}
 function processSelectedOrders(){if(!requirePermission('productOrder.process'))return;const selected=selectedProductOrders();if(!selected.length){alert('Выберите заказы.');return}selected.forEach(o=>{o.status='Заказано';o.statusAt=Date.now();o.reasonForRejection='';notifyProductOrder(o,'Заказано')});save();log('Заказы товара отмечены как заказанные',String(selected.length),'','Коды: '+selected.map(o=>o.code).join(' '));filterProductOrders();alert('Заказы отмечены как заказанные. Создателям отправлены уведомления.')}
 function rejectSelectedOrders(){if(!requirePermission('productOrder.process'))return;const selected=selectedProductOrders();if(!selected.length){alert('Выберите заказы.');return}const reason=String(prompt('Причина отказа (необязательно):')||'');selected.forEach(o=>{o.status='Отказано';o.statusAt=Date.now();o.reasonForRejection=reason;notifyProductOrder(o,'Отказано',reason)});save();log('Отказ в заказах товара',String(selected.length),'','Причина: '+reason);filterProductOrders();alert('Заказы отклонены. Создателям отправлены уведомления.')}
-async function startDeleteProductOrder(id){const owner=isSiteOwner();if(!owner&&!can('productOrder.delete')&&!can('productOrder.process'))return;const o=productOrders().find(x=>String(x.id)===String(id));if(!o){return}const own=String(o.createdBy).toLowerCase()===String(state.user?.login||'').toLowerCase();const processor=owner||can('productOrder.process');if(!processor&&(!own||o.status!=='Ожидание')){alert('Собственные заказы можно удалять только в статусе «Ожидание». После перехода в «Заказано» или «Отказано» удаление доступно только пользователям с правом обработки заказов.');return}if(!own&&!processor){alert('Можно удалять только собственные заказы.');return}if(!confirm('Удалить заказ товара «'+String(o.code||'')+'»'+(owner?' пользователя '+String(o.createdByName||o.createdBy||''):'')+'? Это действие нельзя отменить.'))return;siteSettings().productOrders=productOrders().filter(x=>String(x.id)!==String(id));removeProductOrderNotifications([id]);log('Удаление заказа товара',String(o.code||''),String(o.code||''),owner?'Удалено владельцем':'Удалено создателем; связанные уведомления удалены');try{if(supabaseClient&&cloudReady)await pushCloudStateNow()}catch(e){console.warn('Immediate cloud sync after order deletion failed:',e)}filterProductOrders();if(isSiteOwner()&&document.getElementById('content')&&document.getElementById('topTitle')?.textContent==='Настройки сайта')renderSiteSettings(document.getElementById('content'));}
+async function startDeleteProductOrder(id){const owner=isSiteOwner();if(!owner&&!can('productOrder.delete')&&!can('productOrder.process'))return;const o=productOrders().find(x=>String(x.id)===String(id));if(!o){return}const own=String(o.createdBy).toLowerCase()===String(state.user?.login||'').toLowerCase();const processor=owner||can('productOrder.process');if(!processor&&(!own||o.status!=='Ожидание')){alert('Собственные заказы можно удалять только в статусе «Ожидание». После перехода в «Заказано» или «Отказано» удаление доступно только пользователям с правом обработки заказов.');return}if(!own&&!processor){alert('Можно удалять только собственные заказы.');return}if(!confirm('Удалить заказ товара «'+String(o.code||'')+'»'+(owner?' пользователя '+String(o.createdByName||o.createdBy||''):'')+'? Это действие нельзя отменить.'))return;const previousOrders=productOrders().slice(),previousAnnouncements=(state.announcements||[]).slice();siteSettings().productOrders=productOrders().filter(x=>String(x.id)!==String(id));removeProductOrderNotifications([id]);save();try{if(!supabaseClient||!cloudReady)throw new Error('Нет подключения к Supabase');await pushCloudStateNow();const {data,error}=await supabaseClient.from('app_state_sections').select('payload').eq('section_key','siteSettings').maybeSingle();if(error)throw error;const persisted=Array.isArray(data?.payload?.productOrders)?data.payload.productOrders:[];if(persisted.some(x=>String(x.id)===String(id)))throw new Error('Заказ всё ещё присутствует в Supabase');log('Удаление заказа товара',String(o.code||''),String(o.code||''),owner?'Удалено владельцем':'Удалено создателем; связанные уведомления удалены');filterProductOrders();if(isSiteOwner()&&document.getElementById('content')&&document.getElementById('topTitle')?.textContent==='Настройки сайта')renderSiteSettings(document.getElementById('content'));}catch(e){siteSettings().productOrders=previousOrders;state.announcements=previousAnnouncements;save();alert('Не удалось подтвердить удаление заказа в Supabase. Заказ восстановлен в интерфейсе. Причина: '+String(e?.message||e));filterProductOrders();}}
 // Обработка Сервис-Актов выполняется сразу после подтверждения; таймеры отключены.
 function serviceActUserCanView(u){
  if(!u)return false;
@@ -3816,21 +3952,43 @@ function createServiceAct(e){
  if(!recipients.length){alert('Выберите хотя бы одного получателя уведомления.');return false;}
  const submit=form.querySelector('button[onclick*="createServiceActFromButton"]')||form.querySelector('button[type="submit"]');
  const fail=msg=>{if(submit){submit.disabled=false;submit.textContent='Создать';}alert(msg);};
+ let createdActId='',uploadedPhotoPath='';
  if(submit){submit.disabled=true;submit.textContent='Создание…';}
- const finishWithPhoto=async dataUrl=>{
-  try{
-   if(!prepareServiceActCapacity()){if(submit){submit.disabled=false;submit.textContent='Создать';}return;}
-   const now=Date.now(),id='sa-'+now+'-'+Math.random().toString(36).slice(2,7),creator=state.user.login,creatorName=state.user.name||creator;
-   let photoPath='';if(supabaseClient&&cloudReady){photoPath=await uploadServiceActPhotoDataUrl(dataUrl,`service-acts/${id}`);}else{throw new Error('Supabase Storage недоступен');}
+ const finishWithPhoto=async dataUrl=>{try{if(!prepareServiceActCapacity()){if(submit){submit.disabled=false;submit.textContent='Создать';}return;}
+   const now=Date.now(),id=String(form.dataset.requestId||(form.dataset.requestId='sa-'+now+'-'+Math.random().toString(36).slice(2,7))),creator=state.user.login,creatorName=state.user.name||creator;createdActId=id;
+   let photoPath='';if(supabaseClient&&cloudReady){photoPath=await uploadServiceActPhotoDataUrl(dataUrl,`service-acts/${id}`);uploadedPhotoPath=photoPath;}else{throw new Error('Supabase Storage недоступен');}
    const act={id,description:comment,comment,photoPath,createdAt:now,createdBy:creator,createdByName:creatorName,recipients,processed:false};
+   siteSettings().serviceActs=siteSettings().serviceActs.filter(item=>String(item.id)!==String(id));
    siteSettings().serviceActs.unshift(act);
    if(!Array.isArray(state.announcements))state.announcements=[];
    const recipientNames=recipients.map(login=>{const u=(state.users||[]).find(x=>String(x.login||'').trim().toLowerCase()===login.trim().toLowerCase());return u?.name||login;});
    state.announcements.unshift({id:'ann-sa-'+id,message:`Вам назначен Сервис-Акт от ${creatorName}. Нажмите «Сервис-Акт» → «Посмотреть», чтобы ознакомиться с фотографией и комментарием.`,recipients:recipients.map(x=>x.toLowerCase()),targetLabel:recipientNames.join(', '),createdAt:now,createdBy:creator,readBy:[],readAt:{},serviceActId:id});
-   try{save();}catch(saveErr){siteSettings().serviceActs=siteSettings().serviceActs.filter(x=>String(x.id)!==String(id));state.announcements=state.announcements.filter(x=>x.id!=='ann-sa-'+id);throw saveErr;}
+   save();
+   await pushCloudStateNow();
+   const {data:verifyRow,error:verifyError}=await supabaseClient.from('app_state_sections').select('payload').eq('section_key','siteSettings').maybeSingle();
+   if(verifyError)throw verifyError;
+   const persistedActs=Array.isArray(verifyRow?.payload?.serviceActs)?verifyRow.payload.serviceActs:[];
+   if(!persistedActs.some(item=>String(item.id)===String(id)))throw new Error('Сервис-Акт отсутствует в подтверждённом серверном состоянии');
    try{log('Создание Сервис-Акта',comment,'','Получатели: '+recipientNames.join(', '));}catch(logErr){console.warn('Service Act log failed:',logErr);}
    closeModal();renderServiceAct(document.getElementById('content'));
-  }catch(err){console.error('Service Act creation failed:',err);fail('Не удалось сохранить Сервис-Акт или загрузить фотографию в Supabase Storage. Проверьте подключение и права Storage, затем повторите попытку.');}
+  }catch(err){
+   console.error('Service Act creation failed:',err);
+   let serverChecked=false,serverHasAct=false;
+   if(createdActId&&supabaseClient&&cloudReady){
+    try{const {data:checkRow,error:checkError}=await supabaseClient.from('app_state_sections').select('payload').eq('section_key','siteSettings').maybeSingle();if(checkError)throw checkError;serverChecked=true;serverHasAct=(Array.isArray(checkRow?.payload?.serviceActs)?checkRow.payload.serviceActs:[]).some(item=>String(item.id)===createdActId);}catch(checkError){console.warn('Could not determine Service Act commit status; keeping photo and local retry state:',checkError)}
+   }
+   if(serverHasAct){
+    try{log('Создание Сервис-Акта',comment,'','Получатели: '+recipients.join(', ')+'; подтверждено повторной проверкой');}catch(logErr){console.warn('Service Act log failed:',logErr)}
+    closeModal();renderServiceAct(document.getElementById('content'));return;
+   }
+   if(createdActId&&serverChecked){
+    siteSettings().serviceActs=siteSettings().serviceActs.filter(item=>String(item.id)!==createdActId);
+    state.announcements=(state.announcements||[]).filter(item=>String(item.id)!=='ann-sa-'+createdActId);
+    save();
+    if(uploadedPhotoPath){try{await deleteServiceActPhotoIfUnused(uploadedPhotoPath)}catch(cleanupError){console.warn('Orphan Service Act photo cleanup deferred:',cleanupError)}}
+   }
+   fail(serverChecked?'Сервис-Акт не найден в Supabase. Форма оставлена открытой; повторная отправка использует тот же идентификатор.':'Не удалось проверить результат сохранения в Supabase. Данные и фотография сохранены локально для безопасной повторной проверки. Не закрывайте форму до восстановления соединения.');
+  }
  };
  const reader=new FileReader();
  reader.onerror=()=>fail('Не удалось прочитать фотографию. Попробуйте выбрать другое изображение.');
@@ -3855,7 +4013,7 @@ function createServiceAct(e){
  try{reader.readAsDataURL(file);}catch(err){console.error(err);fail('Не удалось прочитать фотографию. Попробуйте выбрать другое изображение.');}
  return false;
 }
-async function deleteServiceAct(id){const act=siteSettings().serviceActs.find(a=>String(a.id)===String(id));if(!act)return;if(!serviceActCanDeleteAny()){alert('Удалять Сервис-Акты может только пользователь с правом создания Сервис-Актов.');return}if(!confirm('Удалить этот Сервис-Акт?'))return;const photoPath=String(act.photoPath||'');siteSettings().serviceActs=siteSettings().serviceActs.filter(a=>String(a.id)!==String(id));if(Array.isArray(state.announcements))state.announcements=state.announcements.filter(a=>String(a.serviceActId||'')!==String(id)&&String(a.id||'')!=='ann-sa-'+String(id));try{log('Удаление Сервис-Акта',act.comment||act.description||'','','Удалён акт '+String(id)+'; связанные уведомления отменены; создатель: '+String(act.createdByName||act.createdBy||'не указан'));}catch(e){console.warn('Service Act log failed:',e)}let synced=false;try{if(supabaseClient&&cloudReady){await pushCloudStateNow();synced=true}}catch(e){console.warn('Immediate cloud sync after Service Act deletion failed:',e)}if(synced&&photoPath)await deleteServiceActPhotoIfUnused(photoPath);renderServiceAct(document.getElementById('content'))}
+async function deleteServiceAct(id){const act=siteSettings().serviceActs.find(a=>String(a.id)===String(id));if(!act)return;if(!serviceActCanDeleteAny()){alert('Удалять Сервис-Акты может только пользователь с правом создания Сервис-Актов.');return}if(!confirm('Удалить этот Сервис-Акт?'))return;const photoPath=String(act.photoPath||''),previousActs=siteSettings().serviceActs.slice(),previousAnnouncements=(state.announcements||[]).slice();siteSettings().serviceActs=siteSettings().serviceActs.filter(a=>String(a.id)!==String(id));if(Array.isArray(state.announcements))state.announcements=state.announcements.filter(a=>String(a.serviceActId||'')!==String(id)&&String(a.id||'')!=='ann-sa-'+String(id));save();try{if(!supabaseClient||!cloudReady)throw new Error('Нет подключения к Supabase');await pushCloudStateNow();const {data,error}=await supabaseClient.from('app_state_sections').select('payload').eq('section_key','siteSettings').maybeSingle();if(error)throw error;const persisted=Array.isArray(data?.payload?.serviceActs)?data.payload.serviceActs:[];if(persisted.some(a=>String(a.id)===String(id)))throw new Error('Сервис-Акт всё ещё присутствует в Supabase');log('Удаление Сервис-Акта',act.comment||act.description||'','','Удалён акт '+String(id)+'; связанные уведомления отменены; создатель: '+String(act.createdByName||act.createdBy||'не указан'));if(photoPath)await deleteServiceActPhotoIfUnused(photoPath);renderServiceAct(document.getElementById('content'));}catch(e){siteSettings().serviceActs=previousActs;state.announcements=previousAnnouncements;save();alert('Не удалось подтвердить удаление Сервис-Акта в Supabase. Документ восстановлен в интерфейсе. Причина: '+String(e?.message||e));renderServiceAct(document.getElementById('content'));}}
 
 function renderAutoWriteoffSettings(c){
  if(!isSiteOwner()){c.innerHTML='<div class="empty">Настройки Авто-Списания доступны только владельцу.</div>';return;}
@@ -4156,7 +4314,7 @@ function acknowledgeDeliveryNotifications(){const ids=new Set((window.currentDel
 function snoozeDeliveryNotifications(){const key=DELIVERY_NOTICE_SNOOZE_PREFIX+String(state.user?.login||'').toLowerCase();safeLocalStorageSetItem(key,String(Date.now()+5*60*1000));closeDeliveryNoticeModal();window.currentDeliveryNoticeIds=[]}
 async function checkDeliveryNotifications(){
  if(deliveryNoticeCheckRunning||!state.user||!document.body.classList.contains('app-active'))return;
- deliveryNoticeCheckRunning=true;let deliveryDataChanged=false;
+ deliveryNoticeCheckRunning=true;let deliveryDataChanged=false;const requestMutationVersion=localMutationVersion;
  try{
   if(supabaseClient&&cloudReady){
    // Notification checks only need the live announcement/settings sections and
@@ -4171,25 +4329,24 @@ async function checkDeliveryNotifications(){
    if(freshSections.length){
     const freshPayload={};
     freshSections.forEach(row=>{if(row&&typeof row.section_key==='string')freshPayload[row.section_key]=row.payload});
-    applyCloudStatePayload(freshPayload);
-    lastCloudStatePayload={...(lastCloudStatePayload&&typeof lastCloudStatePayload==='object'?lastCloudStatePayload:{}),...freshPayload};
+    applyRemoteSectionsWithoutOverwritingLocal(freshPayload,requestMutationVersion);
    }else{
     // Compatibility fallback for installations that have not been split yet.
     const legacy=await supabaseClient.from('app_state').select('payload').eq('id',CLOUD_STATE_ID).maybeSingle();
     if(legacy.error)throw legacy.error;
     if(legacy.data?.payload){
-     applyCloudStatePayload(legacy.data.payload);
-     lastCloudStatePayload=JSON.parse(JSON.stringify(legacy.data.payload));
+     applyRemoteSectionsWithoutOverwritingLocal(legacy.data.payload,requestMutationVersion);
     }
    }
    const {data,error}=orderResult;
-   if(!error&&Array.isArray(data)){
+   const deliveriesLocallyDirty=requestMutationVersion!==localMutationVersion||(lastCloudOrdersJson!==null&&JSON.stringify(state.deliveries)!==lastCloudOrdersJson);
+   if(!deliveriesLocallyDirty&&!error&&Array.isArray(data)){
     for(const row of data){if(!row.payload||!row.payload.deliveredAt)continue;const idx=state.deliveries.findIndex(d=>String(d.id)===String(row.id));const cloudItem={...row.payload,id:row.payload.id!==undefined?row.payload.id:row.id,status:row.status};if(idx<0){state.deliveries.push(cloudItem);deliveryDataChanged=true}else if(new Date(cloudItem.deliveredAt).getTime()>=new Date(state.deliveries[idx].deliveredAt||0).getTime()){const local=state.deliveries[idx],merged={...local,...cloudItem};merged.deliveryNoticeReadBy=[...new Set([...(Array.isArray(local.deliveryNoticeReadBy)?local.deliveryNoticeReadBy:[]),...(Array.isArray(cloudItem.deliveryNoticeReadBy)?cloudItem.deliveryNoticeReadBy:[])].map(String))];if(JSON.stringify(local)!==JSON.stringify(merged))deliveryDataChanged=true;state.deliveries[idx]=merged;}
     }
    }
   }
  }catch(err){console.warn('Не удалось обновить уведомления о доставках',err)}
- finally{deliveryNoticeCheckRunning=false;resetAuditSnapshot();if(!siteSettings().deliveryNotificationsEnabled&&document.getElementById('modalBox')?.dataset.locked==='delivery-notice')closeDeliveryNoticeModal();if(deliveryDataChanged&&document.getElementById('deliveryTable'))refreshDeliveryPage();maybeShowDeliveryNotifications();setTimeout(maybeShowAnnouncementNotification,250)}
+ finally{deliveryNoticeCheckRunning=false;if(!siteSettings().deliveryNotificationsEnabled&&document.getElementById('modalBox')?.dataset.locked==='delivery-notice')closeDeliveryNoticeModal();if(deliveryDataChanged&&document.getElementById('deliveryTable'))refreshDeliveryPage();maybeShowDeliveryNotifications();setTimeout(maybeShowAnnouncementNotification,250)}
 }
 function openModal(){document.getElementById('modal').classList.add('show')}function closeModal(){const box=document.getElementById('modalBox'),modal=document.getElementById('modal');if(box?.dataset.locked==='delivery-notice'||box?.dataset.locked===ANNOUNCEMENT_NOTICE_LOCK)return;modal.classList.remove('show');delete modal.dataset.keepOpenOnBackdrop;if(box)delete box.dataset.keepOpenOnBackdrop}document.getElementById('modal').addEventListener('click',e=>{if(e.target.id==='modal'){const box=document.getElementById('modalBox');if(e.currentTarget.dataset.keepOpenOnBackdrop==='true'||box?.dataset.keepOpenOnBackdrop==='true'){e.preventDefault();e.stopPropagation();return}closeModal()}})
 setInterval(()=>document.getElementById('clock').textContent=new Date().toLocaleString('ru-RU'),1000);
