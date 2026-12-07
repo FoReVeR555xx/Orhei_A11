@@ -71,6 +71,18 @@ function testPendingQueueUsesConnectionEventsAndManualRetry() {
   assert.ok(html.includes('Повторная отправка запускается при событии восстановления интернет-соединения'), 'sync details must explain event-driven retries');
 }
 
+function testSaveStartsImmediatelyAndUsesCachedSession() {
+  assert.ok(html.includes("supabaseClient.auth.getSession()"), 'save must use the cached Supabase session');
+  assert.ok(!html.includes("supabaseClient.auth.getUser();\n  if(userError)"), 'save must not perform a getUser network round-trip each time');
+  const start = html.indexOf('function pushCloudState(){');
+  const end = html.indexOf('\nfunction resumePendingSyncOnConnectionEvent()', start);
+  assert.ok(start >= 0 && end > start, 'immediate pushCloudState must exist');
+  const source = html.slice(start, end);
+  assert.ok(source.includes('Promise.resolve().then(async()=>{'), 'save should start on the next microtask');
+  assert.doesNotMatch(source, /setTimeout\s*\(/, 'save kickoff must not wait for a debounce timer');
+  assert.ok(source.includes('await pushCloudStateNow()'), 'save kickoff must call cloud sync');
+}
+
 function testJsonSectionConflictDetection() {
   const start = html.indexOf('function findCloudMergeConflict(');
   const end = html.indexOf('let lastCloudServicesJson=null;', start);
@@ -129,6 +141,7 @@ function testRemoteRefreshProtectsLocalEdits() {
   await testSaveQueueSerializesAndCoalesces();
   testRemoteRefreshProtectsLocalEdits();
   testPendingQueueUsesConnectionEventsAndManualRetry();
+testSaveStartsImmediatelyAndUsesCachedSession();
   testNormalizedCollectionsUseConflictChecks();
   testJsonSectionConflictDetection();
   console.log('PASS: save queue serialization, safe refresh, and connection-event/manual pending retry tests.');
