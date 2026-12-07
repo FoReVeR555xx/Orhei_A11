@@ -1581,12 +1581,20 @@ async function pushCloudStateAttempt(){
   // app-state sections. Run them concurrently; the section RPC still serializes
   // conflicting edits per section inside PostgreSQL.
   const previousPayload=lastCloudStatePayload&&typeof lastCloudStatePayload==='object'?lastCloudStatePayload:{};
-  const stateChanged=stableCloudStringify(incoming)!==stableCloudStringify(previousPayload);
+  // Send only sections changed in this browser. The RPC already merges sections
+  // independently, so unchanged 150 KB logs / announcements / settings must not
+  // be retransmitted with every small edit.
+  const changedSectionKeys=Object.keys(incoming).filter(key=>
+    stableCloudStringify(incoming[key])!==stableCloudStringify(previousPayload[key])
+  );
+  const changedBase={},changedIncoming={};
+  changedSectionKeys.forEach(key=>{changedBase[key]=previousPayload[key];changedIncoming[key]=incoming[key]});
+  const stateChanged=changedSectionKeys.length>0;
   const [servicesJson,ordersJson,mergeResult]=await Promise.all([
     persistNormalizedCollection('services',state.services||[],'service',lastCloudServicesJson),
     persistNormalizedCollection('orders',state.deliveries||[],'order',lastCloudOrdersJson),
     stateChanged
-      ? supabaseClient.rpc('merge_app_state_sections',{p_base:previousPayload,p_incoming:incoming})
+      ? supabaseClient.rpc('merge_app_state_sections',{p_base:changedBase,p_incoming:changedIncoming})
       : Promise.resolve({data:null,error:null})
   ]);
   if(mergeResult?.error)throw mergeResult.error;
