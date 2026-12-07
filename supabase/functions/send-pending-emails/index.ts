@@ -28,6 +28,14 @@ Deno.serve(async (req) => {
   const gmailUser = Deno.env.get('GMAIL_SMTP_USER'), gmailPass = Deno.env.get('GMAIL_APP_PASSWORD');
   if (!url || !serviceKey || !gmailUser || !gmailPass) return json({ error: 'Missing server secrets' }, 500);
   const supabase = createClient(url, serviceKey, { auth: { persistSession: false } });
+  // Create one daily in-app reminder at local midnight for each still-pending,
+  // manually created Service Act. The database function is idempotent per act/day.
+  const { data: reminderResult, error: reminderError } = await supabase.rpc('generate_service_act_daily_reminders');
+  if (reminderError) {
+    console.error('Daily Service Act reminder generation failed:', reminderError);
+    return json({ error: `Daily Service Act reminder generation failed: ${reminderError.message}` }, 500);
+  }
+  if (reminderResult?.created) console.log('Daily Service Act reminders created:', reminderResult.created);
   const { data: row, error } = await supabase.from('app_state').select('payload').eq('id','main').maybeSingle();
   if (error) return json({ error: error.message }, 500);
   const payload = row?.payload ?? {}, settings = payload.siteSettings ?? {}, emailCfg = settings.emailNotifications ?? {};
@@ -86,7 +94,7 @@ Deno.serve(async (req) => {
         }
         skipped++; continue;
       }
-      if (now - created < delayMs) continue;
+      if (!n?.serviceActDailyReminder && now - created < delayMs) continue;
       if (!pendingByLogin.has(login)) pendingByLogin.set(login, []);
       pendingByLogin.get(login)!.push({ notification: n, login, email });
     }
@@ -112,7 +120,7 @@ Deno.serve(async (req) => {
         if (hasScheduled) await supabase.from('email_send_logs').update({ status: 'sent', error_message: null }).eq('recipient_login', login).eq('notification_id', notificationId).eq('status', 'scheduled');
         continue;
       }
-      const sendAt = created + delayMs;
+      const sendAt = n?.serviceActDailyReminder ? created : created + delayMs;
       const scheduleText = `Запланировано к отправке не ранее ${fmtTime(sendAt)}. Уведомление создано: ${fmtTime(created)}. Статус: ${now >= sendAt ? 'ожидает ближайшего запуска рассылки' : 'ожидает окончания задержки'}.`;
       if (!hasScheduled) {
         const { error: insertScheduledError } = await supabase.from('email_send_logs').insert({ recipient_login: login, recipient_email: email, notification_id: notificationId, email_type: 'notification', subject: `Запланировано: ${str(n.message).slice(0, 180) || 'уведомление'}`, body: `${scheduleText}\n\nТекст уведомления: ${str(n.message).trim()}`, error_message: scheduleText, status: 'scheduled' });
@@ -143,7 +151,7 @@ Deno.serve(async (req) => {
   for (const [login, candidates] of pendingByLogin) {
     if (!candidates.length) continue;
     const user: any = userByLogin.get(login);
-    if (!user || !isOrderProcessor(user, groups)) continue;
+    if (!user || !isOrderProcessor(user, groups) || candidates.every(item => item.notification?.serviceActDailyReminder)) continue;
     const lastLogin = Date.parse(str(user.lastLoginAt || user.last_login_at || '')) || 0;
     let countQuery = supabase.from('email_delivery_events').select('id', { count: 'exact', head: true }).eq('recipient_login', login).gte('sent_at', lastLogin ? new Date(lastLogin).toISOString() : '1970-01-01T00:00:00.000Z');
     const { count: sentSinceLogin, error: countError } = await countQuery;
@@ -153,11 +161,15 @@ Deno.serve(async (req) => {
       errors++; continue;
     }
     if ((sentSinceLogin || 0) >= 3) {
-      const email = candidates[0]?.email || str(recipients[login]);
-      const reason = `Отправка пропущена: пользователь уже получил ${sentSinceLogin} письма после последнего входа. Последний вход: ${fmtTime(lastLogin)}. Письма после этого входа: ${sentSinceLogin}. Новые письма не отправляются до следующего входа.`;
-      await supabase.from('email_send_logs').insert({ recipient_login: login, recipient_email: email, email_type: 'digest', subject: 'Письмо не отправлено: лимит 3 письма', body: reason, status: 'skipped', error_message: reason });
-      pendingByLogin.set(login, []);
-      skipped += candidates.length;
+      const dailyReminders = candidates.filter(item => item.notification?.serviceActDailyReminder);
+      const regularNotifications = candidates.filter(item => !item.notification?.serviceActDailyReminder);
+      if (regularNotifications.length) {
+        const email = regularNotifications[0]?.email || str(recipients[login]);
+        const reason = `Обычная рассылка пропущена: пользователь уже получил ${sentSinceLogin} письма после последнего входа. Ежедневные напоминания о необработанных Сервис-Актов не ограничиваются этим лимитом.`;
+        await supabase.from('email_send_logs').insert({ recipient_login: login, recipient_email: email, email_type: 'digest', subject: 'Письмо не отправлено: лимит обычной рассылки', body: reason, status: 'skipped', error_message: reason });
+        skipped += regularNotifications.length;
+      }
+      pendingByLogin.set(login, dailyReminders);
     }
   }
 
