@@ -1418,6 +1418,7 @@ let cloudSaveTimer=null;
 let lastCloudStatePayload=null;
 let templateBackgroundLoaded=false;
 function cloudEmail(login){ return String(login||'').trim().toLowerCase()+'@bomba.local'; }
+function stableCloudStringify(value){return JSON.stringify(value,(key,val)=>{if(val&&typeof val==='object'&&!Array.isArray(val)){const sorted={};Object.keys(val).sort().forEach(k=>{sorted[k]=val[k]});return sorted}return val})}
 function cloudSafeState(){
   const clean=JSON.parse(JSON.stringify(state));
   delete clean.user;
@@ -1469,13 +1470,23 @@ async function persistTemplateBackground(background,userId){
 }
 async function loadCloudState(){
   if(!supabaseClient) return false;
-  const {data,error}=await supabaseClient.from('app_state').select('payload').eq('id',CLOUD_STATE_ID).maybeSingle();
+  const {data,error}=await supabaseClient.from('app_state_sections').select('section_key,payload');
   if(error) throw error;
-  if(data?.payload && Object.keys(data.payload).length){
-    const p=data.payload;
+  const p={};
+  (data||[]).forEach(row=>{if(row&&typeof row.section_key==='string')p[row.section_key]=row.payload});
+  if(Object.keys(p).length){
     applyCloudStatePayload(p);
     lastCloudStatePayload=JSON.parse(JSON.stringify(p));
     await loadTemplateBackgroundCloud();
+    return true;
+  }
+  // Safe first-run fallback: keep existing installations readable if the section
+  // table has not been populated yet. Normal operation uses app_state_sections.
+  const legacy=await supabaseClient.from('app_state').select('payload').eq('id',CLOUD_STATE_ID).maybeSingle();
+  if(legacy.error) throw legacy.error;
+  if(legacy.data?.payload&&Object.keys(legacy.data.payload).length){
+    applyCloudStatePayload(legacy.data.payload);
+    lastCloudStatePayload=JSON.parse(JSON.stringify(legacy.data.payload));
     return true;
   }
   lastCloudStatePayload={};
@@ -1568,12 +1579,17 @@ async function pushCloudStateAttempt(){
   const servicesJson=await persistNormalizedCollection('services',state.services||[],'service',lastCloudServicesJson);
   const ordersJson=await persistNormalizedCollection('orders',state.deliveries||[],'order',lastCloudOrdersJson);
   const incoming=cloudSafeState();
-  const {data:merged,error}=await supabaseClient.rpc('merge_app_state',{p_base:lastCloudStatePayload||{},p_incoming:incoming});
-  if(error)throw error;
-  if(merged&&typeof merged==='object'){
-    lastCloudStatePayload=JSON.parse(JSON.stringify(merged));
-    applyCloudStatePayload(merged);
-  }else lastCloudStatePayload=JSON.parse(JSON.stringify(incoming));
+  // Save shared state by independent section rows. Skip the RPC entirely when
+  // this browser has no shared-state changes; services/orders remain normalized.
+  const previousPayload=lastCloudStatePayload&&typeof lastCloudStatePayload==='object'?lastCloudStatePayload:{};
+  if(stableCloudStringify(incoming)!==stableCloudStringify(previousPayload)){
+    const {data:merged,error}=await supabaseClient.rpc('merge_app_state_sections',{p_base:previousPayload,p_incoming:incoming});
+    if(error)throw error;
+    if(merged&&typeof merged==='object'){
+      lastCloudStatePayload=JSON.parse(JSON.stringify(merged));
+      applyCloudStatePayload(merged);
+    }else lastCloudStatePayload=JSON.parse(JSON.stringify(incoming));
+  }
   lastCloudServicesJson=servicesJson;
   lastCloudOrdersJson=ordersJson;
   resetAuditSnapshot();
@@ -1793,7 +1809,7 @@ async function refreshFromRealtime(){
   const reasons=[...pendingRealtimeReasons];pendingRealtimeReasons.clear();
   const page=document.querySelector('.nav button.active')?.dataset.page;
   const keepPrintableDocumentOpen=!!document.querySelector('.doc-toolbar')&&!!document.querySelector('.document-page');
-  if(!reasons.length||reasons.includes('app_state'))await loadCloudState();
+  if(!reasons.length||reasons.includes('app_state_sections')||reasons.includes('app_state_legacy'))await loadCloudState();
   if(!reasons.length||reasons.includes('services')||reasons.includes('orders')){
    if(reasons.includes('services')&&!reasons.includes('orders')){
     const {data,error}=await supabaseClient.from('services').select('id,service_number,created_by,created_at,updated_at,payload').order('created_at',{ascending:false});if(error)throw error;
@@ -1814,7 +1830,7 @@ async function refreshFromRealtime(){
 }
 function scheduleRealtimeRefresh(reason){pendingRealtimeReasons.add(reason||'изменение');realtimeLastEventAt=Date.now();setRealtimeIndicator('syncing','Обновление…');clearTimeout(realtimeRefreshTimer);realtimeRefreshTimer=setTimeout(refreshFromRealtime,180);}
 function stopRealtimeSync(){if(realtimeChannel&&supabaseClient){try{supabaseClient.removeChannel(realtimeChannel)}catch(_){}}realtimeChannel=null;pendingRealtimeReasons.clear();clearTimeout(realtimeRefreshTimer);clearTimeout(realtimeReconnectTimer);realtimeRefreshTimer=null;realtimeReconnectTimer=null;setRealtimeIndicator('offline','Нет связи')}
-function startRealtimeSync(){if(!supabaseClient||!state.user)return;stopRealtimeSync();setRealtimeIndicator('connecting','Подключение…');realtimeChannel=supabaseClient.channel('orhei-live-sync-main').on('postgres_changes',{event:'UPDATE',schema:'public',table:'app_state',filter:'id=eq.main'},payload=>scheduleRealtimeRefresh('app_state')).on('postgres_changes',{event:'*',schema:'public',table:'services'},()=>scheduleRealtimeRefresh('services')).on('postgres_changes',{event:'*',schema:'public',table:'orders'},()=>scheduleRealtimeRefresh('orders')).on('postgres_changes',{event:'*',schema:'public',table:'profiles'},()=>scheduleRealtimeRefresh('profiles')).on('postgres_changes',{event:'*',schema:'public',table:'service_template_assets'},()=>scheduleRealtimeRefresh('template_asset')).on('postgres_changes',{event:'UPDATE',schema:'public',table:'device_access_revision'},()=>validateCurrentDeviceAccess()).on('postgres_changes',{event:'*',schema:'public',table:'revoked_auth_sessions',filter:`user_id=eq.${state.user.id}`},()=>{if(state.user){alert('Ваша сессия завершена администратором. Войдите снова.');logout()}}).on('postgres_changes',{event:'*',schema:'public',table:'revoked_auth_users',filter:`user_id=eq.${state.user.id}`},()=>{if(state.user){alert('Ваша сессия завершена администратором. Войдите снова.');logout()}}).subscribe(status=>{if(status==='SUBSCRIBED'){realtimeLastEventAt=Date.now();setRealtimeIndicator('live','В реальном времени');flushPendingSync()}else if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'){setRealtimeIndicator('error','Нет синхронизации');clearTimeout(realtimeReconnectTimer);realtimeReconnectTimer=setTimeout(()=>{if(state.user)startRealtimeSync()},5000)}else if(status==='CLOSED'){setRealtimeIndicator('offline','Нет связи')}})}
+function startRealtimeSync(){if(!supabaseClient||!state.user)return;stopRealtimeSync();setRealtimeIndicator('connecting','Подключение…');realtimeChannel=supabaseClient.channel('orhei-live-sync-main').on('postgres_changes',{event:'*',schema:'public',table:'app_state_sections'},()=>scheduleRealtimeRefresh('app_state_sections')).on('postgres_changes',{event:'UPDATE',schema:'public',table:'app_state',filter:'id=eq.main'},()=>scheduleRealtimeRefresh('app_state_legacy')).on('postgres_changes',{event:'*',schema:'public',table:'services'},()=>scheduleRealtimeRefresh('services')).on('postgres_changes',{event:'*',schema:'public',table:'orders'},()=>scheduleRealtimeRefresh('orders')).on('postgres_changes',{event:'*',schema:'public',table:'profiles'},()=>scheduleRealtimeRefresh('profiles')).on('postgres_changes',{event:'*',schema:'public',table:'service_template_assets'},()=>scheduleRealtimeRefresh('template_asset')).on('postgres_changes',{event:'UPDATE',schema:'public',table:'device_access_revision'},()=>validateCurrentDeviceAccess()).on('postgres_changes',{event:'*',schema:'public',table:'revoked_auth_sessions',filter:`user_id=eq.${state.user.id}`},()=>{if(state.user){alert('Ваша сессия завершена администратором. Войдите снова.');logout()}}).on('postgres_changes',{event:'*',schema:'public',table:'revoked_auth_users',filter:`user_id=eq.${state.user.id}`},()=>{if(state.user){alert('Ваша сессия завершена администратором. Войдите снова.');logout()}}).subscribe(status=>{if(status==='SUBSCRIBED'){realtimeLastEventAt=Date.now();setRealtimeIndicator('live','В реальном времени');flushPendingSync()}else if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'){setRealtimeIndicator('error','Нет синхронизации');clearTimeout(realtimeReconnectTimer);realtimeReconnectTimer=setTimeout(()=>{if(state.user)startRealtimeSync()},5000)}else if(status==='CLOSED'){setRealtimeIndicator('offline','Нет связи')}})}
 
 function withLoginTimeout(promise,ms,label){
  let timer;
@@ -3903,7 +3919,7 @@ const IMG_B64='iVBORw0KGgoAAAANSUhEUgAABFEAAAWPCAYAAABgWmtMAAAQAElEQVR4AeS8i5rkO
 const TEMPLATE_VERSION='2026-09-12-high-quality-form-v1';
 if(localStorage.getItem('av_template_background_version')!==TEMPLATE_VERSION){try{const existingBackground=localStorage.getItem('av_template_background');if(existingBackground==='data:image/png;base64,'+IMG_B64)localStorage.removeItem('av_template_background')}catch(_){}safeLocalStorageSetItem('av_template_background_version',TEMPLATE_VERSION);}
 function parseLogDate(value){if(!value)return NaN;const s=String(value).trim();const ru=s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);if(ru)return new Date(Number(ru[3]),Number(ru[2])-1,Number(ru[1]),Number(ru[4]||0),Number(ru[5]||0),Number(ru[6]||0)).getTime();const n=Date.parse(s);return Number.isFinite(n)?n:NaN}
-async function refreshLogsFromCloud(){if(!supabaseClient||!state.user)return;try{const {data,error}=await supabaseClient.from('app_state').select('payload').eq('id',CLOUD_STATE_ID).maybeSingle();if(error)throw error;if(Array.isArray(data?.payload?.logs)){state.logs=data.payload.logs;if(pruneAuditRestoreWindow())save();filterLogs()}}catch(e){console.warn('Не удалось обновить журнал из Supabase:',e)}}
+async function refreshLogsFromCloud(){if(!supabaseClient||!state.user)return;try{const {data,error}=await supabaseClient.from('app_state_sections').select('payload').eq('section_key','logs').maybeSingle();if(error)throw error;if(Array.isArray(data?.payload)){state.logs=data.payload;if(pruneAuditRestoreWindow())save();filterLogs()}}catch(e){console.warn('Не удалось обновить журнал из Supabase:',e)}}
 function renderLogs(c){if(!requirePermission('logs.view'))return;c.innerHTML=`<div class="page-head"><div><h1>Логи</h1><div class="muted">Журнал действий пользователей</div></div></div><div class="table-card"><div class="toolbar" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><input id="logSearch" placeholder="Поиск..." oninput="filterLogs()"><select id="logType" onchange="filterLogs()"><option value="">Все действия</option><option>Вход в систему</option><option>Создание сервиса</option><option>Открытие документа</option><option>Отправка документа</option></select><label style="font-size:12px">С даты <input id="logDateFrom" type="date" onchange="filterLogs()"></label><label style="font-size:12px">По дату <input id="logDateTo" type="date" onchange="filterLogs()"></label>${isSiteOwner()?'<button class="btn danger" type="button" onclick="clearLogsByDateRange()">Очистить логи за период</button>':''}</div><div id="logsTable"></div></div>`;const logTimes=(state.logs||[]).map(x=>parseLogDate(x.date)).filter(Number.isFinite);if(logTimes.length){const asDateInput=ts=>{const d=new Date(ts);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};const from=document.getElementById('logDateFrom'),to=document.getElementById('logDateTo');if(from)from.value=asDateInput(Math.min(...logTimes));if(to)to.value=asDateInput(Math.max(...logTimes));}filterLogs();refreshWhitelistLogRules().then(()=>filterLogs());refreshLogsFromCloud()}
 function filteredLogsForView(){const q=(document.getElementById('logSearch')?.value||'').toLowerCase(),t=document.getElementById('logType')?.value||'',from=document.getElementById('logDateFrom')?.value,to=document.getElementById('logDateTo')?.value;const fromTs=from?new Date(from+'T00:00:00').getTime():-Infinity,toTs=to?new Date(to+'T23:59:59.999').getTime():Infinity;return (state.logs||[]).filter(x=>{const ts=parseLogDate(x.date);return (!t||x.action===t)&&JSON.stringify(x).toLowerCase().includes(q)&&(!from||Number.isFinite(ts)&&ts>=fromTs)&&(!to||Number.isFinite(ts)&&ts<=toTs)}).sort((a,b)=>(Number(b.auditAt)||parseLogDate(b.date)||Number(b.id)||0)-(Number(a.auditAt)||parseLogDate(a.date)||Number(a.id)||0))}
 function filterLogs(){const root=document.getElementById('logsTable');if(!root)return;const a=filteredLogsForView();root.innerHTML=`<div class="muted" style="padding:8px 12px">Показано: ${a.length} записей из ${(state.logs||[]).length}</div><div class="table-wrap"><table><thead><tr><th>Дата/время</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>IP / браузер / устройство</th><th>Детали</th></tr></thead><tbody>${a.map(x=>`<tr class="log-click-row ${deviceRowClass(x)}" style="cursor:pointer" title="Открыть связанный документ или место изменений" onclick="${Array.isArray(x.changes)?`viewAuditLog('${esc(String(x.id))}')`:`openLogTarget('${esc(String(x.id))}')`}"><td>${esc(x.date)}</td><td>${esc(x.user)}</td><td>${esc(x.action)}</td><td>${esc(auditHumanLabel(x.object||''))}</td><td>${deviceOriginLabel(x)}<div>${deviceIpDisplay(x)}<small>${esc(x.browser||'Браузер не определён')}</small>${deviceIdDisplay(x)}</td><td>${esc(x.details||'—')}${Array.isArray(x.changes)?` <button type="button" class="btn small" onclick="event.stopPropagation();viewAuditLog('${esc(String(x.id))}')">До / После (${x.changes.length})</button>`:''}</td></tr>`).join('')||'<tr><td colspan="6" class="muted">Нет записей за выбранный период.</td></tr>'}</tbody></table></div>`}
