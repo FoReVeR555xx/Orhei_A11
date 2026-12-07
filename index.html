@@ -1576,15 +1576,22 @@ async function pushCloudStateAttempt(){
   const {data:{user},error:userError}=await supabaseClient.auth.getUser();
   if(userError) throw userError;
   if(!user) throw new Error('Сессия пользователя Supabase не найдена');
-  const servicesJson=await persistNormalizedCollection('services',state.services||[],'service',lastCloudServicesJson);
-  const ordersJson=await persistNormalizedCollection('orders',state.deliveries||[],'order',lastCloudOrdersJson);
   const incoming=cloudSafeState();
-  // Save shared state by independent section rows. Skip the RPC entirely when
-  // this browser has no shared-state changes; services/orders remain normalized.
+  // These three writes target independent storage: services, orders and shared
+  // app-state sections. Run them concurrently; the section RPC still serializes
+  // conflicting edits per section inside PostgreSQL.
   const previousPayload=lastCloudStatePayload&&typeof lastCloudStatePayload==='object'?lastCloudStatePayload:{};
-  if(stableCloudStringify(incoming)!==stableCloudStringify(previousPayload)){
-    const {data:merged,error}=await supabaseClient.rpc('merge_app_state_sections',{p_base:previousPayload,p_incoming:incoming});
-    if(error)throw error;
+  const stateChanged=stableCloudStringify(incoming)!==stableCloudStringify(previousPayload);
+  const [servicesJson,ordersJson,mergeResult]=await Promise.all([
+    persistNormalizedCollection('services',state.services||[],'service',lastCloudServicesJson),
+    persistNormalizedCollection('orders',state.deliveries||[],'order',lastCloudOrdersJson),
+    stateChanged
+      ? supabaseClient.rpc('merge_app_state_sections',{p_base:previousPayload,p_incoming:incoming})
+      : Promise.resolve({data:null,error:null})
+  ]);
+  if(mergeResult?.error)throw mergeResult.error;
+  if(stateChanged){
+    const merged=mergeResult?.data;
     if(merged&&typeof merged==='object'){
       lastCloudStatePayload=JSON.parse(JSON.stringify(merged));
       applyCloudStatePayload(merged);
@@ -1862,13 +1869,21 @@ async function login(e){
    currentDeviceInfo={deviceId:getPersistentDeviceId(),browser:getBrowserDisplayName(),...getDeviceDisplayInfo(),ip:accessResult.data?.ip||''};
    if(!accessResult.data?.allowed){await supabaseClient.auth.signOut();showMessage(translateAccessDenial(accessResult.data?.reason));return;}
    const hasPendingLocal=readPendingSync().length>0;
-   loginStage='Загрузка основных данных';
-   const hadCloud=hasPendingLocal?true:await withLoginTimeout(loadCloudState(),12000,'Загрузка данных');
+   let hadCloud=true;
+   if(!hasPendingLocal){
+     loginStage='Параллельная загрузка данных';
+     const [cloudStateLoaded]=await Promise.all([
+       withLoginTimeout(loadCloudState(),12000,'Загрузка данных'),
+       withLoginTimeout(loadCloudCollections(),12000,'Загрузка документов'),
+       withLoginTimeout(syncCloudProfiles(),10000,'Загрузка пользователей')
+     ]);
+     hadCloud=cloudStateLoaded;
+   }else{
+     cloudReady=true;
+     loginStage='Загрузка пользователей';
+     await withLoginTimeout(syncCloudProfiles(),10000,'Загрузка пользователей');
+   }
    ensurePermissionCatalog();
-   loginStage='Загрузка документов';
-   if(!hasPendingLocal) await withLoginTimeout(loadCloudCollections(),12000,'Загрузка документов'); else cloudReady=true;
-   loginStage='Загрузка пользователей';
-   await withLoginTimeout(syncCloudProfiles(),10000,'Загрузка пользователей');
    let found=(state.users||[]).find(x=>String(x.login||'').toLowerCase()===u.toLowerCase());
    if(found && found.status==='Неактивен'){
      await supabaseClient.auth.signOut();
@@ -4136,10 +4151,32 @@ async function checkDeliveryNotifications(){
  deliveryNoticeCheckRunning=true;let deliveryDataChanged=false;
  try{
   if(supabaseClient&&cloudReady){
-   await loadCloudState();
-   const {data,error}=await supabaseClient.from('orders').select('id,status,payload');
+   // Notification checks only need the live announcement/settings sections and
+   // delivered orders. Avoid downloading the full 226 KB app-state and every order
+   // every 30 seconds.
+   const [sectionResult,orderResult]=await Promise.all([
+    supabaseClient.from('app_state_sections').select('section_key,payload').in('section_key',['announcements','siteSettings']),
+    supabaseClient.from('orders').select('id,status,payload').eq('status','Доставлен')
+   ]);
+   if(sectionResult.error)throw sectionResult.error;
+   const freshSections=sectionResult.data||[];
+   if(freshSections.length){
+    const freshPayload={};
+    freshSections.forEach(row=>{if(row&&typeof row.section_key==='string')freshPayload[row.section_key]=row.payload});
+    applyCloudStatePayload(freshPayload);
+    lastCloudStatePayload={...(lastCloudStatePayload&&typeof lastCloudStatePayload==='object'?lastCloudStatePayload:{}),...freshPayload};
+   }else{
+    // Compatibility fallback for installations that have not been split yet.
+    const legacy=await supabaseClient.from('app_state').select('payload').eq('id',CLOUD_STATE_ID).maybeSingle();
+    if(legacy.error)throw legacy.error;
+    if(legacy.data?.payload){
+     applyCloudStatePayload(legacy.data.payload);
+     lastCloudStatePayload=JSON.parse(JSON.stringify(legacy.data.payload));
+    }
+   }
+   const {data,error}=orderResult;
    if(!error&&Array.isArray(data)){
-    for(const row of data){if(row.status!=='Доставлен'||!row.payload||!row.payload.deliveredAt)continue;const idx=state.deliveries.findIndex(d=>String(d.id)===String(row.id));const cloudItem={...row.payload,id:row.payload.id!==undefined?row.payload.id:row.id,status:row.status};if(idx<0){state.deliveries.push(cloudItem);deliveryDataChanged=true}else if(new Date(cloudItem.deliveredAt).getTime()>=new Date(state.deliveries[idx].deliveredAt||0).getTime()){const local=state.deliveries[idx],merged={...local,...cloudItem};merged.deliveryNoticeReadBy=[...new Set([...(Array.isArray(local.deliveryNoticeReadBy)?local.deliveryNoticeReadBy:[]),...(Array.isArray(cloudItem.deliveryNoticeReadBy)?cloudItem.deliveryNoticeReadBy:[])].map(String))];if(JSON.stringify(local)!==JSON.stringify(merged))deliveryDataChanged=true;state.deliveries[idx]=merged;}
+    for(const row of data){if(!row.payload||!row.payload.deliveredAt)continue;const idx=state.deliveries.findIndex(d=>String(d.id)===String(row.id));const cloudItem={...row.payload,id:row.payload.id!==undefined?row.payload.id:row.id,status:row.status};if(idx<0){state.deliveries.push(cloudItem);deliveryDataChanged=true}else if(new Date(cloudItem.deliveredAt).getTime()>=new Date(state.deliveries[idx].deliveredAt||0).getTime()){const local=state.deliveries[idx],merged={...local,...cloudItem};merged.deliveryNoticeReadBy=[...new Set([...(Array.isArray(local.deliveryNoticeReadBy)?local.deliveryNoticeReadBy:[]),...(Array.isArray(cloudItem.deliveryNoticeReadBy)?cloudItem.deliveryNoticeReadBy:[])].map(String))];if(JSON.stringify(local)!==JSON.stringify(merged))deliveryDataChanged=true;state.deliveries[idx]=merged;}
     }
    }
   }
