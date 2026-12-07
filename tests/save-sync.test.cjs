@@ -55,6 +55,22 @@ async function testSaveQueueSerializesAndCoalesces() {
 }
 
 
+
+function testPendingQueueUsesConnectionEventsAndManualRetry() {
+  assert.ok(html.includes('function resumePendingSyncOnConnectionEvent()'), 'connection event resume handler must exist');
+  assert.ok(html.includes('pendingSyncConnectionEventQueued=true'), 'a connection event received during an active send must not be lost');
+  assert.ok(html.includes("window.addEventListener('online'"), 'browser online event must trigger a retry');
+  assert.ok(html.includes("window.addEventListener('focus',resumePendingSyncOnConnectionEvent)"), 'returning to the tab must re-check connectivity');
+  assert.ok(html.includes("document.addEventListener('visibilitychange'"), 'making the tab visible must re-check connectivity');
+  assert.ok(html.includes("if(status==='SUBSCRIBED'){realtimeConnectionReady=true"), 'Supabase subscription recovery must trigger queued sync');
+  assert.ok(html.includes('if(realtimeConnectionReady)flushPendingSync(false);else startRealtimeSync()'), 'queued sync must wait for a restored Supabase channel when needed');
+  assert.ok(html.includes('async function retryPendingSyncNow(button)'), 'manual retry handler must exist');
+  assert.ok(html.includes('onclick="retryPendingSyncNow(this)"'), 'retry button must call the manual handler');
+  assert.doesNotMatch(html, /pendingSyncRetryTimer|pendingSyncBackoffMs|schedulePendingSyncRetry/, 'pending queue must not use retry timers or timer backoff');
+  assert.doesNotMatch(html, /setInterval\(\(\)=>\{if\(state\.user&&readPendingSync\(\)\.length/, 'pending queue must not use a periodic watchdog');
+  assert.ok(html.includes('Повторная отправка запускается при событии восстановления интернет-соединения'), 'sync details must explain event-driven retries');
+}
+
 function testJsonSectionConflictDetection() {
   const start = html.indexOf('function findCloudMergeConflict(');
   const end = html.indexOf('let lastCloudServicesJson=null;', start);
@@ -112,9 +128,10 @@ function testRemoteRefreshProtectsLocalEdits() {
 (async () => {
   await testSaveQueueSerializesAndCoalesces();
   testRemoteRefreshProtectsLocalEdits();
+  testPendingQueueUsesConnectionEventsAndManualRetry();
   testNormalizedCollectionsUseConflictChecks();
   testJsonSectionConflictDetection();
-  console.log('PASS: save queue single-flight/coalescing/retry and safe remote refresh tests.');
+  console.log('PASS: save queue serialization, safe refresh, and connection-event/manual pending retry tests.');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
