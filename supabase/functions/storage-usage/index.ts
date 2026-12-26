@@ -29,9 +29,12 @@ Deno.serve(async (req) => {
     const { data: profile, error: profileError } = await admin.from('profiles')
       .select('login,group_name,status').eq('id', authData.user.id).maybeSingle()
     if (profileError) return json({ error: 'Не удалось проверить права владельца' }, 500)
-    const login = String(profile?.login || authData.user.email?.split('@')[0] || '').toLowerCase()
-    const group = String(profile?.group_name || '').trim().toLocaleLowerCase('ru-RU')
-    const owner = profile?.status !== 'Неактивен' && (login === 'admin' || ['владельцы','владелец','администраторы','администратор','owners','owner','admins','admin'].includes(group))
+    if (!profile || !['активен','active','активна'].includes(String(profile.status || '').trim().toLowerCase())) {
+      return json({ error: 'Учётная запись отключена или профиль не найден' }, 403)
+    }
+    const login = String(profile.login || '').toLowerCase()
+    const group = String(profile.group_name || '').trim().toLocaleLowerCase('ru-RU')
+    const owner = login === 'admin' || ['владельцы','владелец','администраторы','администратор','owners','owner','admins','admin'].includes(group)
     if (!owner) return json({ error: 'Статистика хранилища доступна только владельцу сайта' }, 403)
     const { data, error } = await admin.rpc('get_bomba_storage_usage')
     if (error) return json({ error: 'Не удалось прочитать статистику: ' + error.message }, 500)
