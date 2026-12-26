@@ -124,16 +124,43 @@ Deno.serve(async (req) => {
       callerProfile?.login ||
       String(caller.email || '').split('@')[0]
 
-    const isAdmin =
-      String(callerLogin).toLowerCase() === 'admin' &&
-      callerProfile?.status !== 'Неактивен'
+    const callerStatus = String(callerProfile?.status || '').trim().toLowerCase()
+    const callerIsActive = !!callerProfile && ['активен', 'active', 'активна'].includes(callerStatus)
+    const isAdmin = callerIsActive && String(callerLogin).toLowerCase() === 'admin'
     const callerPermissions = Array.isArray(callerProfile?.permissions)
       ? callerProfile.permissions.map((p: unknown) => String(p))
       : []
-    const canManageUsers = isAdmin || (callerProfile?.status !== 'Неактивен' && callerPermissions.includes('users.manage'))
 
+    const { data: groupsRow, error: groupsError } = await admin
+      .from('app_state_sections')
+      .select('payload')
+      .eq('section_key', 'groups')
+      .maybeSingle()
+    if (groupsError) return json({ error: `Не удалось проверить группы: ${groupsError.message}` }, 500)
+    const groupDefinitions = Array.isArray(groupsRow?.payload) ? groupsRow.payload : []
+    const normalizeGroup = (value: unknown) => String(value || '').trim().toLocaleLowerCase('ru-RU')
+    const callerGroup = groupDefinitions.find((g: any) => normalizeGroup(g?.name) === normalizeGroup(callerProfile?.group_name))
+    const effectiveCallerPermissions = new Set<string>([
+      ...callerPermissions,
+      ...(Array.isArray(callerGroup?.permissions) ? callerGroup.permissions.map((p: unknown) => String(p)) : []),
+    ])
+    const privilegedGroupNames = new Set(['владельцы', 'владелец', 'owners', 'owner', 'администраторы', 'администратор', 'admin'])
+    const validateGroupAssignment = (groupName: string) => {
+      if (isAdmin) return null
+      const normalized = normalizeGroup(groupName)
+      if (privilegedGroupNames.has(normalized)) return 'Назначать группу владельцев или администраторов может только главный администратор.'
+      const targetGroup = groupDefinitions.find((g: any) => normalizeGroup(g?.name) === normalized)
+      if (!targetGroup) return 'Можно назначать только существующую группу.'
+      const targetPermissions = Array.isArray(targetGroup.permissions) ? targetGroup.permissions.map((p: unknown) => String(p)) : []
+      if (targetPermissions.some((permission: string) => !effectiveCallerPermissions.has(permission))) {
+        return 'Нельзя назначить группу с правами, которых нет у вашей учётной записи.'
+      }
+      return null
+    }
+
+    const canManageUsers = callerIsActive && (isAdmin || callerPermissions.includes('users.manage'))
     if (!canManageUsers) {
-      return json({ error: 'Недостаточно прав: требуется users.manage' }, 403)
+      return json({ error: 'Недостаточно прав: требуется активная учётная запись и users.manage' }, 403)
     }
 
     // ============================================================
@@ -209,6 +236,9 @@ Deno.serve(async (req) => {
           400,
         )
       }
+
+      const groupError = validateGroupAssignment(group)
+      if (groupError) return json({ error: groupError }, 403)
 
       const {
         data: created,
@@ -346,6 +376,9 @@ Deno.serve(async (req) => {
       if (normalizeLogin(current.login) === 'admin' && !isAdmin) {
         return json({ error: 'Управлять главным администратором может только он сам' }, 403)
       }
+      if (!isAdmin && privilegedGroupNames.has(normalizeGroup(current.group_name))) {
+        return json({ error: 'Изменять учётную запись владельца или администратора может только главный администратор.' }, 403)
+      }
 
       userId = current.id
 
@@ -373,6 +406,10 @@ Deno.serve(async (req) => {
       const group = String(
         body.group ?? current.group_name,
       ).trim()
+      if (normalizeGroup(group) !== normalizeGroup(current.group_name)) {
+        const groupError = validateGroupAssignment(group)
+        if (groupError) return json({ error: groupError }, 403)
+      }
 
       const status = String(
         body.status ?? current.status,
@@ -527,6 +564,9 @@ Deno.serve(async (req) => {
 
       if (profile?.login && normalizeLogin(profile.login) === 'admin') {
         return json({ error: 'Главного администратора удалить нельзя' }, 400)
+      }
+      if (!isAdmin && profile?.group_name && privilegedGroupNames.has(normalizeGroup(profile.group_name))) {
+        return json({ error: 'Удалять учётную запись владельца или администратора может только главный администратор.' }, 403)
       }
 
       let authUserId = String(profile?.id || '')
